@@ -1,0 +1,6 @@
+{
+  "name": "Lokal Studio",
+  "description": "Local-first AI workspace with Campaign & Visual Studio, multi-turn Gemini chat, Universal AI Connector, Model Hub, Terminal, and permission-gated Autonomous Agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

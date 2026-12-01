@@ -1,0 +1,14 @@
+{
+  "appId": "com.lokalstudio.app",
+  "appName": "Lokal Studio",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}
