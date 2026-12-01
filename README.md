@@ -87,8 +87,8 @@ Switch anytime between **Auto**, **GPU (WebGPU)**, and **CPU (WASM)** from the h
 
 Lokal Studio includes a native Capacitor Android project in `android/` configured for **Android 8.0+ (`minSdkVersion 26`, `targetSdkVersion 34`)**, responsive phone/tablet layouts (`XS`–`XXXL` breakpoints, `viewport-fit=cover`, `adjustResize` keyboard handling), and automatic on-device offline persistence (`localStorage` + WebGPU/CPU WASM + loopback `127.0.0.1` support).
 
-### Option A: Download APK from GitHub Actions
-Push this repository to GitHub and open **Actions → Build Android 8+ APK** (or run the workflow manually via **Run workflow**) to download `LokalStudio-Android8+-debug-apk` (`app-debug.apk`).
+### Option A: Download APK from GitHub Actions / Releases
+Push this repository to GitHub and open **Releases** (or **Actions → Build Android 8+ APK**) to download `LokalStudio-Android8.apk`.
 
 ### Option B: Build APK Locally (Requires JDK 17 + Android SDK)
 
