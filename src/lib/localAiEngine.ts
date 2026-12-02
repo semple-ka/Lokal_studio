@@ -1,11 +1,5 @@
-import {
-  CreateMLCEngine,
-  type InitProgressReport,
-  type MLCEngine,
-  prebuiltAppConfig,
-} from '@mlc-ai/web-llm';
-import { Wllama } from '@wllama/wllama';
-import wllamaWasmUrl from '@wllama/wllama/esm/wasm/wllama.wasm?url';
+import type { InitProgressReport, MLCEngine } from '@mlc-ai/web-llm';
+import type { Wllama } from '@wllama/wllama';
 import type {
   DeviceTier,
   LocalEnginePreference,
@@ -64,6 +58,16 @@ export interface MemoryOptimizationProfile {
 }
 
 export function computeSafeCpuThreadCount(): number {
+  const isCrossOriginIsolated =
+    typeof globalThis !== 'undefined' &&
+    Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated);
+
+  // Android Capacitor WebView and non-COOP/COEP servers lack SharedArrayBuffer;
+  // force single-threaded WASM so worker thread spawning never throws runtime errors.
+  if (!isCrossOriginIsolated) {
+    return 1;
+  }
+
   const cores =
     typeof navigator !== 'undefined' && navigator.hardwareConcurrency
       ? navigator.hardwareConcurrency
@@ -385,6 +389,35 @@ class HybridLocalRuntime {
   private lastFreeRamGb: number = 4.5;
   private lastDeviceTier: DeviceTier = 'mid-range';
   private webgpuDeviceLostReason: string | null = null;
+  private lastError: string | null = null;
+  private operationQueue: Promise<void> = Promise.resolve();
+  private activeAbortController: AbortController | null = null;
+
+  private enqueueLoad<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.operationQueue.then(task, task);
+    this.operationQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  public getLastError(): string | null {
+    return this.lastError;
+  }
+
+  public abortActiveGeneration(): void {
+    if (this.activeAbortController) {
+      this.activeAbortController.abort();
+      this.activeAbortController = null;
+    }
+    try {
+      const maybeInterrupt = this.mlcEngine as unknown as { interruptGenerate?: () => void } | null;
+      maybeInterrupt?.interruptGenerate?.();
+    } catch {
+      // Ignore engine interrupt errors
+    }
+  }
 
   public getActiveEngine(): LocalEngineType {
     return this.activeEngine;
@@ -449,26 +482,33 @@ class HybridLocalRuntime {
     callbacks?: LocalLoadCallbacks,
     hardware?: { freeRamGb: number; deviceTier: DeviceTier }
   ): Promise<LocalLoadResult> {
-    const start = performance.now();
-    await this.unloadBrowserEngines();
-    const profile = resolveOptimizedContextConfig({
-      requestedCtx: nCtx,
-      freeRamGb: hardware?.freeRamGb ?? this.lastFreeRamGb,
-      deviceTier: hardware?.deviceTier ?? this.lastDeviceTier,
-      engine: 'WASM',
-    });
+    return this.enqueueLoad(async () => {
+      const start = performance.now();
+      this.abortActiveGeneration();
+      await this.unloadBrowserEngines();
+      const profile = resolveOptimizedContextConfig({
+        requestedCtx: nCtx,
+        freeRamGb: hardware?.freeRamGb ?? this.lastFreeRamGb,
+        deviceTier: hardware?.deviceTier ?? this.lastDeviceTier,
+        engine: 'WASM',
+      });
 
-    callbacks?.onProgress?.(
-      10,
-      `Initializing CPU WASM (${profile.effectiveCtx} ctx, ${profile.cpuThreads} threads) for ${file.name}...`,
-      'WASM'
-    );
+      callbacks?.onProgress?.(
+        10,
+        `Initializing CPU WASM (${profile.effectiveCtx} ctx, ${profile.cpuThreads} thread${profile.cpuThreads === 1 ? '' : 's'}) for ${file.name}...`,
+        'WASM'
+      );
 
-    const wllama = new Wllama(
-      { default: wllamaWasmUrl },
-      { suppressNativeLog: true, allowOffline: true }
-    );
-    callbacks?.onProgress?.(45, `Loading ${file.name} with q8_0 KV memory optimization...`, 'WASM');
+      const [{ Wllama }, { default: wllamaWasmUrl }] = await Promise.all([
+        import('@wllama/wllama'),
+        import('@wllama/wllama/esm/wasm/wllama.wasm?url'),
+      ]);
+
+      const wllama = new Wllama(
+        { default: wllamaWasmUrl },
+        { suppressNativeLog: true, allowOffline: true }
+      );
+      callbacks?.onProgress?.(45, `Loading ${file.name} with q8_0 KV memory optimization...`, 'WASM');
     await wllama.loadModel([file], {
       n_ctx: profile.effectiveCtx,
       n_batch: profile.nBatch,
@@ -500,9 +540,22 @@ class HybridLocalRuntime {
       fallbackTrail: [],
       effectiveCtx: profile.effectiveCtx,
     };
+    });
   }
 
   public async loadModelWithCascade(params: {
+    model: ModelRegistryEntry;
+    quant?: QuantType;
+    preference: LocalEnginePreference;
+    nCtx?: number;
+    freeRamGb?: number;
+    deviceTier?: DeviceTier;
+    callbacks?: LocalLoadCallbacks;
+  }): Promise<LocalLoadResult> {
+    return this.enqueueLoad(() => this.performCascadeLoad(params));
+  }
+
+  private async performCascadeLoad(params: {
     model: ModelRegistryEntry;
     quant?: QuantType;
     preference: LocalEnginePreference;
@@ -522,6 +575,8 @@ class HybridLocalRuntime {
     const quant = params.quant ?? model.defaultQuant;
     const fallbackTrail: string[] = [];
     const totalStart = performance.now();
+    this.abortActiveGeneration();
+    this.lastError = null;
 
     this.lastLoadedModel = model;
     this.lastLoadedQuant = quant;
@@ -547,7 +602,14 @@ class HybridLocalRuntime {
       const gpuCheck = await checkWebGpuSupport({
         clearSessionBreaker: preference === 'WebGPU',
       });
-      const modelRecord = prebuiltAppConfig.model_list.find(
+
+      let webllmMod: typeof import('@mlc-ai/web-llm') | null = null;
+      if (gpuCheck.supported) {
+        callbacks?.onProgress?.(1, `Loading WebGPU runtime module...`, 'WebGPU');
+        webllmMod = await import('@mlc-ai/web-llm');
+      }
+
+      const modelRecord = webllmMod?.prebuiltAppConfig.model_list.find(
         (m) => m.model_id === model.webllmModelId
       );
 
@@ -560,7 +622,7 @@ class HybridLocalRuntime {
         Boolean(gpuCheck.maxBufferSizeMb) &&
         (modelRecord?.vram_required_MB ?? 0) > (gpuCheck.maxBufferSizeMb as number);
 
-      if (gpuCheck.supported && modelRecord && !missingShaderF16 && !exceedsAdapterBuffer) {
+      if (gpuCheck.supported && webllmMod && modelRecord && !missingShaderF16 && !exceedsAdapterBuffer) {
         const gpuProfile = resolveOptimizedContextConfig({
           requestedCtx: nCtx,
           freeRamGb,
@@ -593,7 +655,7 @@ class HybridLocalRuntime {
             'WebGPU'
           );
           const webgpuStart = performance.now();
-          const engine = await CreateMLCEngine(
+          const engine = await webllmMod.CreateMLCEngine(
             model.webllmModelId,
             {
               logLevel: 'SILENT',
@@ -692,6 +754,10 @@ class HybridLocalRuntime {
           'WASM'
         );
         const wasmStart = performance.now();
+        const [{ Wllama }, { default: wllamaWasmUrl }] = await Promise.all([
+          import('@wllama/wllama'),
+          import('@wllama/wllama/esm/wasm/wllama.wasm?url'),
+        ]);
         const wllama = new Wllama(
           { default: wllamaWasmUrl },
           { suppressNativeLog: true, allowOffline: true }
@@ -766,6 +832,7 @@ class HybridLocalRuntime {
       const startupNote = isBonsai1Bit
         ? `Bonsai 8B (${quant}) requires the PrismML llama.cpp server running on http://localhost:8080/v1 (or enable Ollama/LM Studio).`
         : 'WebGPU & CPU WASM fallback failed and no localhost inference server was detected on ports 11434 (Ollama), 1234 (LM Studio), 8080 (llama.cpp), or 8000 (vLLM).';
+      this.lastError = startupNote;
       throw new Error(startupNote);
     }
 
@@ -798,219 +865,260 @@ class HybridLocalRuntime {
     maxTokens?: number;
     onToken?: (accumulatedText: string) => void;
     callbacks?: LocalLoadCallbacks;
+    signal?: AbortSignal;
   }): Promise<LocalInferenceResult> {
     const started = performance.now();
     const temperature = params.temperature ?? 0.6;
     const maxTokens = Math.min(params.maxTokens ?? 800, Math.floor(this.activeEffectiveCtx * 0.45));
     const maxPromptBudget = Math.max(384, this.activeEffectiveCtx - maxTokens - 64);
 
+    this.abortActiveGeneration();
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+    const onExternalAbort = () => controller.abort();
+    params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
     const { compacted: safeMessages, droppedTurns } = compactMessagesForContextBudget(
       params.messages,
       maxPromptBudget
     );
 
-    if (this.activeEngine === 'WebGPU' && this.mlcEngine) {
-      try {
-        const stream = await this.mlcEngine.chat.completions.create({
-          messages: safeMessages,
-          temperature,
-          max_tokens: maxTokens,
-          stream: true,
-          stream_options: { include_usage: true },
-        });
-        let accumulated = '';
-        let tokensUsed = 0;
-        for await (const chunk of stream) {
-          const delta = chunk.choices?.[0]?.delta?.content;
-          if (delta) {
-            accumulated += delta;
-            params.onToken?.(accumulated);
-          }
-          if (chunk.usage?.total_tokens) {
-            tokensUsed = chunk.usage.total_tokens;
-          }
-        }
-        return {
-          replyText: accumulated,
-          engineUsed: 'WebGPU',
-          modelLabel: this.activeModelLabel || this.loadedMlcModelId || 'WebGPU Model',
-          tokensUsed: tokensUsed || Math.ceil(accumulated.length / 4),
-          latencyMs: Math.round(performance.now() - started),
-          compactedTurns: droppedTurns,
-        };
-      } catch (err) {
-        if (!isWebGpuDeviceError(err)) {
-          throw err;
-        }
-        const reason =
-          'WebGPU GPU device lost during inference -> switched to low-burden CPU WASM';
-        this.webgpuDeviceLostReason = reason;
-        await this.unloadBrowserEngines({ skipMlcUnload: true });
-        this.activeEngine = 'None';
-
-        if (this.lastLoadedModel && this.lastPreference !== 'WebGPU') {
-          params.callbacks?.onFallback?.(reason);
-          await this.loadModelWithCascade({
-            model: this.lastLoadedModel,
-            quant: this.lastLoadedQuant,
-            preference: 'WASM',
-            nCtx: this.lastNCtx,
-            freeRamGb: this.lastFreeRamGb,
-            deviceTier: this.lastDeviceTier,
-            callbacks: params.callbacks,
-          });
-          const retried = await this.generateChat({
-            messages: params.messages,
+    try {
+      if (this.activeEngine === 'WebGPU' && this.mlcEngine) {
+        try {
+          const stream = await this.mlcEngine.chat.completions.create({
+            messages: safeMessages,
             temperature,
-            maxTokens,
-            onToken: params.onToken,
+            max_tokens: maxTokens,
+            stream: true,
+            stream_options: { include_usage: true },
           });
-          return {
-            ...retried,
-            fallbackNotice: reason,
-          };
-        }
-        throw new Error(reason);
-      }
-    }
-
-    if (this.activeEngine === 'WASM' && this.wllamaEngine?.isModelLoaded()) {
-      const runWasmStream = async (msgs: LocalChatMessageInput[]) => {
-        const stream = await this.wllamaEngine!.createChatCompletion({
-          messages: msgs,
-          temperature,
-          max_tokens: maxTokens,
-          stream: true,
-        });
-        let accumulated = '';
-        let tokensUsed = 0;
-        let tokenStep = 0;
-        for await (const chunk of stream) {
-          const delta = chunk.choices?.[0]?.delta?.content;
-          if (delta) {
-            accumulated += delta;
-            params.onToken?.(accumulated);
-            tokenStep++;
-            // Yield periodically so the UI thread stays cool & responsive under CPU WASM
-            if (tokenStep % 12 === 0) {
-              await new Promise((r) => setTimeout(r, 0));
+          let accumulated = '';
+          let tokensUsed = 0;
+          for await (const chunk of stream) {
+            if (controller.signal.aborted) break;
+            const delta = chunk.choices?.[0]?.delta?.content;
+            if (delta) {
+              accumulated += delta;
+              params.onToken?.(accumulated);
+            }
+            if (chunk.usage?.total_tokens) {
+              tokensUsed = chunk.usage.total_tokens;
             }
           }
-          if (chunk.usage?.total_tokens) {
-            tokensUsed = chunk.usage.total_tokens;
+          if (controller.signal.aborted && !accumulated.trim()) {
+            throw new Error('Generation stopped by user.');
           }
-        }
-        return { accumulated, tokensUsed };
-      };
-
-      try {
-        const { accumulated, tokensUsed } = await runWasmStream(safeMessages);
-        return {
-          replyText: accumulated,
-          engineUsed: 'WASM',
-          modelLabel: this.activeModelLabel || 'CPU WASM GGUF',
-          tokensUsed: tokensUsed || Math.ceil(accumulated.length / 4),
-          latencyMs: Math.round(performance.now() - started),
-          compactedTurns: droppedTurns,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (/kv_cache_full|context|oom/i.test(msg)) {
-          // Emergency retry with tighter 50% prompt compaction
-          const { compacted: tightMsgs, droppedTurns: tightDropped } =
-            compactMessagesForContextBudget(params.messages, Math.floor(maxPromptBudget * 0.5));
-          const { accumulated, tokensUsed } = await runWasmStream(tightMsgs);
           return {
-            replyText: accumulated,
+            replyText: controller.signal.aborted
+              ? `${accumulated}\n\n[Generation stopped by user.]`
+              : accumulated,
+            engineUsed: 'WebGPU',
+            modelLabel: this.activeModelLabel || this.loadedMlcModelId || 'WebGPU Model',
+            tokensUsed: tokensUsed || Math.ceil(accumulated.length / 4),
+            latencyMs: Math.round(performance.now() - started),
+            compactedTurns: droppedTurns,
+          };
+        } catch (err) {
+          if (!isWebGpuDeviceError(err)) {
+            throw err;
+          }
+          const reason =
+            'WebGPU GPU device lost during inference -> switched to low-burden CPU WASM';
+          this.webgpuDeviceLostReason = reason;
+          await this.unloadBrowserEngines({ skipMlcUnload: true });
+          this.activeEngine = 'None';
+
+          if (this.lastLoadedModel && this.lastPreference !== 'WebGPU') {
+            params.callbacks?.onFallback?.(reason);
+            await this.loadModelWithCascade({
+              model: this.lastLoadedModel,
+              quant: this.lastLoadedQuant,
+              preference: 'WASM',
+              nCtx: this.lastNCtx,
+              freeRamGb: this.lastFreeRamGb,
+              deviceTier: this.lastDeviceTier,
+              callbacks: params.callbacks,
+            });
+            const retried = await this.generateChat({
+              messages: params.messages,
+              temperature,
+              maxTokens,
+              onToken: params.onToken,
+              signal: params.signal,
+            });
+            return {
+              ...retried,
+              fallbackNotice: reason,
+            };
+          }
+          throw new Error(reason);
+        }
+      }
+
+      if (this.activeEngine === 'WASM' && this.wllamaEngine?.isModelLoaded()) {
+        const runWasmStream = async (msgs: LocalChatMessageInput[]) => {
+          const stream = await this.wllamaEngine!.createChatCompletion({
+            messages: msgs,
+            temperature,
+            max_tokens: maxTokens,
+            stream: true,
+          });
+          let accumulated = '';
+          let tokensUsed = 0;
+          let tokenStep = 0;
+          for await (const chunk of stream) {
+            if (controller.signal.aborted) break;
+            const delta = chunk.choices?.[0]?.delta?.content;
+            if (delta) {
+              accumulated += delta;
+              params.onToken?.(accumulated);
+              tokenStep++;
+              // Yield periodically so the UI thread stays cool & responsive under CPU WASM
+              if (tokenStep % 12 === 0) {
+                await new Promise((r) => setTimeout(r, 0));
+              }
+            }
+            if (chunk.usage?.total_tokens) {
+              tokensUsed = chunk.usage.total_tokens;
+            }
+          }
+          return { accumulated, tokensUsed };
+        };
+
+        try {
+          const { accumulated, tokensUsed } = await runWasmStream(safeMessages);
+          if (controller.signal.aborted && !accumulated.trim()) {
+            throw new Error('Generation stopped by user.');
+          }
+          return {
+            replyText: controller.signal.aborted
+              ? `${accumulated}\n\n[Generation stopped by user.]`
+              : accumulated,
             engineUsed: 'WASM',
             modelLabel: this.activeModelLabel || 'CPU WASM GGUF',
             tokensUsed: tokensUsed || Math.ceil(accumulated.length / 4),
             latencyMs: Math.round(performance.now() - started),
-            compactedTurns: tightDropped,
-            fallbackNotice: 'Auto-compacted long context to avoid browser OOM.',
+            compactedTurns: droppedTurns,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (/kv_cache_full|context|oom/i.test(msg) && !controller.signal.aborted) {
+            // Emergency retry with tighter 50% prompt compaction
+            const { compacted: tightMsgs, droppedTurns: tightDropped } =
+              compactMessagesForContextBudget(params.messages, Math.floor(maxPromptBudget * 0.5));
+            const { accumulated, tokensUsed } = await runWasmStream(tightMsgs);
+            return {
+              replyText: accumulated,
+              engineUsed: 'WASM',
+              modelLabel: this.activeModelLabel || 'CPU WASM GGUF',
+              tokensUsed: tokensUsed || Math.ceil(accumulated.length / 4),
+              latencyMs: Math.round(performance.now() - started),
+              compactedTurns: tightDropped,
+              fallbackNotice: 'Auto-compacted long context to avoid browser OOM.',
+            };
+          }
+
+          if (!controller.signal.aborted) {
+            await this.unloadBrowserEngines({ skipMlcUnload: true });
+            this.activeEngine = 'None';
+          }
+          throw err instanceof Error
+            ? err
+            : new Error('CPU WASM inference failed. Try reloading the model or switching to Localhost.');
+        }
+      }
+
+      if (this.activeLocalhost) {
+        const targetModel =
+          this.activeLocalhostModel || this.activeLocalhost.models[0] || 'local-model';
+
+        if (this.activeLocalhost.source === 'browser') {
+          const resp = await fetch(`${this.activeLocalhost.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              model: targetModel,
+              messages: safeMessages,
+              temperature,
+              max_tokens: maxTokens,
+              stream: false,
+            }),
+          });
+          const raw = await resp.text();
+          let data: {
+            choices?: Array<{ message?: { content?: string } }>;
+            usage?: { total_tokens?: number };
+            error?: { message?: string };
+          } = {};
+          try {
+            data = JSON.parse(raw) as typeof data;
+          } catch {
+            if (!resp.ok) {
+              throw new Error(
+                `Localhost ${this.activeLocalhost.name} returned HTTP ${resp.status}: ${raw.slice(0, 120)}`
+              );
+            }
+          }
+          if (!resp.ok) {
+            throw new Error(
+              data.error?.message ||
+                `Localhost ${this.activeLocalhost.name} returned HTTP ${resp.status}`
+            );
+          }
+          const replyText = data.choices?.[0]?.message?.content ?? '';
+          params.onToken?.(replyText);
+          return {
+            replyText,
+            engineUsed: this.activeLocalhost.engineLabel,
+            modelLabel: `${this.activeLocalhost.name} · ${targetModel}`,
+            tokensUsed: data.usage?.total_tokens ?? Math.ceil(replyText.length / 4),
+            latencyMs: Math.round(performance.now() - started),
+            compactedTurns: droppedTurns,
           };
         }
 
-        await this.unloadBrowserEngines({ skipMlcUnload: true });
-        this.activeEngine = 'None';
-        throw err instanceof Error
-          ? err
-          : new Error('CPU WASM inference failed. Try reloading the model or switching to Localhost.');
-      }
-    }
-
-    if (this.activeLocalhost) {
-      const targetModel =
-        this.activeLocalhostModel || this.activeLocalhost.models[0] || 'local-model';
-
-      if (this.activeLocalhost.source === 'browser') {
-        const resp = await fetch(`${this.activeLocalhost.baseUrl}/chat/completions`, {
+        const resp = await apiFetch('/api/local/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
+            baseUrl: this.activeLocalhost.baseUrl,
             model: targetModel,
             messages: safeMessages,
             temperature,
-            max_tokens: maxTokens,
-            stream: false,
+            maxTokens,
           }),
         });
         const data = (await resp.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-          usage?: { total_tokens?: number };
-          error?: { message?: string };
+          replyText?: string;
+          tokensUsed?: number;
+          model?: string;
+          error?: string;
         };
         if (!resp.ok) {
-          throw new Error(
-            data.error?.message ||
-              `Localhost ${this.activeLocalhost.name} returned HTTP ${resp.status}`
-          );
+          throw new Error(data.error || `Localhost ${this.activeLocalhost.name} error.`);
         }
-        const replyText = data.choices?.[0]?.message?.content ?? '';
+        const replyText = data.replyText ?? '';
         params.onToken?.(replyText);
         return {
           replyText,
           engineUsed: this.activeLocalhost.engineLabel,
-          modelLabel: `${this.activeLocalhost.name} · ${targetModel}`,
-          tokensUsed: data.usage?.total_tokens ?? Math.ceil(replyText.length / 4),
+          modelLabel: `${this.activeLocalhost.name} · ${data.model || targetModel}`,
+          tokensUsed: data.tokensUsed ?? Math.ceil(replyText.length / 4),
           latencyMs: Math.round(performance.now() - started),
           compactedTurns: droppedTurns,
         };
       }
 
-      const resp = await apiFetch('/api/local/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          baseUrl: this.activeLocalhost.baseUrl,
-          model: targetModel,
-          messages: safeMessages,
-          temperature,
-          maxTokens,
-        }),
-      });
-      const data = (await resp.json()) as {
-        replyText?: string;
-        tokensUsed?: number;
-        model?: string;
-        error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || `Localhost ${this.activeLocalhost.name} error.`);
+      throw new Error('No local model loaded yet.');
+    } finally {
+      params.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
       }
-      const replyText = data.replyText ?? '';
-      params.onToken?.(replyText);
-      return {
-        replyText,
-        engineUsed: this.activeLocalhost.engineLabel,
-        modelLabel: `${this.activeLocalhost.name} · ${data.model || targetModel}`,
-        tokensUsed: data.tokensUsed ?? Math.ceil(replyText.length / 4),
-        latencyMs: Math.round(performance.now() - started),
-        compactedTurns: droppedTurns,
-      };
     }
-
-    throw new Error('No local model loaded yet.');
   }
 }
 

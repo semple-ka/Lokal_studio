@@ -9,6 +9,10 @@ import {
 import type { AspectRatioOption, ImageSizeOption } from '../types/studio';
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { apiFetch } from '../lib/standaloneWorkspace';
+import {
+  createOfflineVisualCardDataUrl,
+  downloadDataUrlSafely,
+} from '../lib/browserUtils';
 
 interface GeneratedVisualItem {
   id: string;
@@ -16,6 +20,7 @@ interface GeneratedVisualItem {
   imageSize: ImageSizeOption;
   aspectRatio: AspectRatioOption;
   imageUrl: string;
+  isOfflineFallback?: boolean;
   createdAt: number;
 }
 
@@ -61,9 +66,34 @@ export const VisualStudioView: React.FC<VisualStudioViewProps> = ({
           aspectRatio,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Image generation failed.');
+      const data = (await res.json()) as {
+        imageUrl?: string;
+        error?: string;
+        offlineFallbackRecommended?: boolean;
+      };
+      if (!res.ok || !data.imageUrl) {
+        const offlineCard = createOfflineVisualCardDataUrl({
+          title: prompt.trim().slice(0, 72),
+          subtitle: `Offline visual layout (${imageSize} · ${aspectRatio})`,
+          badge: 'OFFLINE VISUAL CARD',
+          aspectRatio,
+        });
+        const fallbackItem: GeneratedVisualItem = {
+          id: `vis-${Date.now()}`,
+          prompt: prompt.trim(),
+          imageSize,
+          aspectRatio,
+          imageUrl: offlineCard,
+          isOfflineFallback: true,
+          createdAt: Date.now(),
+        };
+        setGallery((prev) => [fallbackItem, ...prev]);
+        setSelectedId(fallbackItem.id);
+        if (!isDesktop) setCompactTab('canvas');
+        setError(
+          data.error ||
+            'Cloud image service offline — showing on-device SVG preview card.'
+        );
         return;
       }
 
@@ -78,9 +108,31 @@ export const VisualStudioView: React.FC<VisualStudioViewProps> = ({
       setGallery((prev) => [item, ...prev]);
       setSelectedId(item.id);
       if (!isDesktop) setCompactTab('canvas');
-      onToast(`Generated ${imageSize} visual with gemini-3-pro-image-preview.`);
+      onToast(`Generated ${imageSize} visual with gemini-3-pro-image.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Network error generating image.');
+      const offlineCard = createOfflineVisualCardDataUrl({
+        title: prompt.trim().slice(0, 72),
+        subtitle: `Offline visual layout (${imageSize} · ${aspectRatio})`,
+        badge: 'OFFLINE VISUAL CARD',
+        aspectRatio,
+      });
+      const fallbackItem: GeneratedVisualItem = {
+        id: `vis-${Date.now()}`,
+        prompt: prompt.trim(),
+        imageSize,
+        aspectRatio,
+        imageUrl: offlineCard,
+        isOfflineFallback: true,
+        createdAt: Date.now(),
+      };
+      setGallery((prev) => [fallbackItem, ...prev]);
+      setSelectedId(fallbackItem.id);
+      if (!isDesktop) setCompactTab('canvas');
+      setError(
+        err instanceof Error
+          ? `${err.message} — rendered offline SVG preview card.`
+          : 'Network error generating image.'
+      );
     } finally {
       setIsGenerating(false);
     }
@@ -96,7 +148,7 @@ export const VisualStudioView: React.FC<VisualStudioViewProps> = ({
           High-Resolution Visual Generator
         </h2>
         <p className="text-[12px] text-[#94A3B8] mt-0.5 font-mono">
-          Engine: gemini-3-pro-image-preview
+          Engine: gemini-3-pro-image
         </p>
       </div>
 
@@ -206,20 +258,28 @@ export const VisualStudioView: React.FC<VisualStudioViewProps> = ({
       <div className="p-4 border-t border-[#232C3B] flex flex-col min-[600px]:flex-row min-[600px]:items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
           <p className="text-[12px] font-mono text-[#94A3B8]">
-            {activeItem.imageSize} · {activeItem.aspectRatio} · gemini-3-pro-image-preview
+            {activeItem.imageSize} · {activeItem.aspectRatio} ·{' '}
+            {activeItem.isOfflineFallback ? 'Offline SVG Card' : 'gemini-3-pro-image'}
           </p>
           <p className="text-[13px] text-[#CBD5E1] truncate mt-0.5">
             {activeItem.prompt}
           </p>
         </div>
-        <a
-          href={activeItem.imageUrl}
-          download={`lokal-visual-${activeItem.imageSize}.png`}
+        <button
+          type="button"
+          onClick={() => {
+            const ext = activeItem.isOfflineFallback ? 'svg' : 'png';
+            const ok = downloadDataUrlSafely(
+              activeItem.imageUrl,
+              `lokal-visual-${activeItem.imageSize}.${ext}`
+            );
+            onToast(ok ? `Saved visual as .${ext}` : 'Download unavailable on this device.');
+          }}
           className="min-h-[44px] min-[600px]:min-h-[40px] flex items-center justify-center gap-1.5 px-4 rounded-xl bg-[#2563EB] hover:bg-[#3B82F6] text-xs font-semibold text-white whitespace-nowrap shrink-0"
         >
           <Download className="w-4 h-4" />
-          Download PNG
-        </a>
+          Download {activeItem.isOfflineFallback ? 'SVG' : 'PNG'}
+        </button>
       </div>
       {gallery.length > 1 && (
         <div className="px-4 py-3 border-t border-[#232C3B] flex items-center gap-3 overflow-x-auto">
@@ -255,7 +315,7 @@ export const VisualStudioView: React.FC<VisualStudioViewProps> = ({
         Visual Canvas Ready
       </h3>
       <p className="text-[13px] text-[#94A3B8] max-w-sm mx-auto">
-        Select 1K, 2K, or 4K resolution and generate high-fidelity campaign artwork with gemini-3-pro-image-preview.
+        Select 1K, 2K, or 4K resolution and generate high-fidelity campaign artwork with gemini-3-pro-image.
       </p>
     </div>
   );

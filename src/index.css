@@ -6,23 +6,25 @@
     --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-sans: "Public Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-size: 14.5px;
   }
 
-  html {
-    zoom: 0.9;
-    height: 100%;
-    overflow-x: hidden;
-    max-width: 100%;
-    -webkit-text-size-adjust: 100%;
-    touch-action: manipulation;
+  @media (min-width: 1024px) {
+    :root {
+      font-size: 15px;
+    }
   }
 
+  html,
   body,
   #root {
     height: 100%;
     height: 100dvh;
-    overflow-x: hidden;
+    width: 100%;
     max-width: 100%;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+    touch-action: manipulation;
   }
 
   #root {

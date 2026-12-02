@@ -1,21 +1,27 @@
 import type {
   AgentTask,
+  AuthHeaderType,
   CampaignBundle,
+  ChatMessage,
   ChatSession,
   ConnectorConfig,
   DeviceControlLogEntry,
   LocalhostServerTarget,
   ModelRegistryEntry,
   PromptTemplate,
+  ProviderPresetName,
   SandboxFile,
   WorkspaceSettings,
   WorkspaceSnapshot,
 } from '../types/studio';
 import {
+  calculateThinkingScore,
   DEFAULT_LOCALHOST_TARGETS,
   DEFAULT_PROMPT_LIBRARY,
   DEFAULT_SETTINGS,
   INITIAL_MODELS,
+  normalizeBaseUrl,
+  runCrossCheckVerification,
 } from './studioLogic';
 
 const STORAGE_KEY = 'lokal_studio_standalone_workspace_v1';
@@ -33,6 +39,15 @@ declare global {
     Capacitor?: {
       isNativePlatform?: () => boolean;
       getPlatform?: () => string;
+      Plugins?: {
+        App?: {
+          addListener?: (
+            eventName: string,
+            handler: (event: { canGoBack?: boolean }) => void
+          ) => Promise<{ remove: () => Promise<void> }>;
+          exitApp?: () => Promise<void>;
+        };
+      };
     };
   }
 }
@@ -40,6 +55,25 @@ declare global {
 export function isCapacitorAndroidRuntime(): boolean {
   if (typeof window === 'undefined') return false;
   return Boolean(window.Capacitor?.isNativePlatform?.());
+}
+
+function normalizeClientSandboxPath(rawPath: string): string | null {
+  const cleaned = rawPath.trim().replace(/\\/g, '/');
+  if (!cleaned.startsWith('/LokalStudio/') || cleaned === '/LokalStudio/') return null;
+  const parts: string[] = [];
+  for (const segment of cleaned.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      parts.pop();
+    } else {
+      parts.push(segment);
+    }
+  }
+  const normalized = `/${parts.join('/')}`;
+  if (!normalized.startsWith('/LokalStudio/') || normalized === '/LokalStudio/') {
+    return null;
+  }
+  return normalized;
 }
 
 function createSeedState(): StandaloneState {
@@ -147,10 +181,32 @@ function readState(): StandaloneState {
 }
 
 function saveState(state: StandaloneState): void {
+  if (state.auditLog.length > 150) state.auditLog.length = 150;
+  if (state.deviceControlLog.length > 150) state.deviceControlLog.length = 150;
+  if (state.backups.length > 40) state.backups.length = 40;
+  if (state.campaigns.length > 50) state.campaigns.length = 50;
+
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
-    // Ignore quota overflow
+    // Prune heavy base64 images & excess logs if Android WebView storage quota is tight
+    try {
+      state.campaigns = state.campaigns.map((c, idx) =>
+        idx > 2 && c.imageUrl?.startsWith('data:image/')
+          ? {
+              ...c,
+              imageUrl: null,
+              imageError: 'Cleared cached hero image from older campaign to save device storage.',
+            }
+          : c
+      );
+      state.auditLog = state.auditLog.slice(0, 40);
+      state.deviceControlLog = state.deviceControlLog.slice(0, 40);
+      state.backups = state.backups.slice(0, 15);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore unrecoverable quota overflow
+    }
   }
 }
 
@@ -168,6 +224,123 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+function buildConnectorHeaders(
+  authHeaderType: AuthHeaderType,
+  apiKey: string,
+  customHeaders: Array<{ key: string; value: string }>,
+  providerPreset: ProviderPresetName
+): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) {
+    if (authHeaderType === 'x-api-key') headers['x-api-key'] = apiKey;
+    else if (authHeaderType === 'x-goog-api-key') headers['x-goog-api-key'] = apiKey;
+    else if (authHeaderType === 'Custom') headers['Authorization'] = apiKey;
+    else headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  if (providerPreset === 'Anthropic' || authHeaderType === 'x-api-key') {
+    headers['anthropic-version'] = '2023-06-01';
+  }
+  for (const h of customHeaders) {
+    const k = h.key.trim();
+    const v = h.value.trim();
+    if (k && v) headers[k] = v;
+  }
+  return headers;
+}
+
+async function callConnectorDirectly(params: {
+  rawFetch: typeof window.fetch;
+  connector: StandaloneConnector;
+  history: ChatMessage[];
+  userMessage: string;
+  systemInstruction: string;
+}): Promise<{ replyText: string; tokensUsed: number; latencyMs: number; costEstimate: number }> {
+  const norm = normalizeBaseUrl(
+    params.connector.baseUrl,
+    params.connector.endpointPath,
+    params.connector.providerPreset
+  );
+  if (!norm.isValid) {
+    throw new Error(norm.error ?? 'Invalid connector Base URL');
+  }
+  const isAnthropic =
+    params.connector.providerPreset === 'Anthropic' ||
+    norm.fullEndpointUrl.endsWith('/messages');
+  const prior = params.history
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .slice(-16)
+    .map((m) => ({ role: m.role, content: m.content }));
+
+  const reqBody = isAnthropic
+    ? {
+        model: params.connector.modelName,
+        system: params.systemInstruction,
+        max_tokens: params.connector.maxTokens || 800,
+        messages: [...prior, { role: 'user', content: params.userMessage }],
+      }
+    : {
+        model: params.connector.modelName,
+        temperature: params.connector.temperature ?? 0.7,
+        max_tokens: params.connector.maxTokens ?? 800,
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          ...prior,
+          { role: 'user', content: params.userMessage },
+        ],
+      };
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), (params.connector.timeoutSec || 30) * 1000);
+  try {
+    const res = await params.rawFetch(norm.fullEndpointUrl, {
+      method: 'POST',
+      headers: buildConnectorHeaders(
+        params.connector.authHeaderType,
+        params.connector.localApiKey || '',
+        params.connector.customHeaders,
+        params.connector.providerPreset
+      ),
+      body: JSON.stringify(reqBody),
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - startedAt;
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`Connector HTTP ${res.status}: ${text.slice(0, 180)}`);
+    }
+    let parsed: {
+      choices?: Array<{ message?: { content?: string } }>;
+      content?: Array<{ text?: string }>;
+      usage?: {
+        total_tokens?: number;
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        input_tokens?: number;
+        output_tokens?: number;
+      };
+    } = {};
+    try {
+      parsed = JSON.parse(text) as typeof parsed;
+    } catch {
+      throw new Error('Connector returned non-JSON response.');
+    }
+    const replyText =
+      parsed.choices?.[0]?.message?.content ?? parsed.content?.[0]?.text ?? '';
+    const tokensUsed =
+      parsed.usage?.total_tokens ??
+      (parsed.usage?.prompt_tokens ?? parsed.usage?.input_tokens ?? 0) +
+        (parsed.usage?.completion_tokens ?? parsed.usage?.output_tokens ?? 0);
+    const isLocal =
+      norm.fullEndpointUrl.includes('localhost') ||
+      norm.fullEndpointUrl.includes('127.0.0.1');
+    const costEstimate = isLocal ? 0 : Number(((tokensUsed / 1000) * 0.0015).toFixed(5));
+    return { replyText: replyText.trim(), tokensUsed, latencyMs, costEstimate };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function handleStandaloneApi(
   rawFetch: typeof window.fetch,
   urlPath: string,
@@ -175,7 +348,14 @@ async function handleStandaloneApi(
 ): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const bodyText = typeof init?.body === 'string' ? init.body : '';
-  const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+  let body: Record<string, unknown> = {};
+  if (bodyText) {
+    try {
+      body = JSON.parse(bodyText) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ error: 'Malformed JSON payload.' }, 400);
+    }
+  }
   const state = readState();
 
   if (urlPath === '/api/workspace' && method === 'GET') {
@@ -187,7 +367,7 @@ async function handleStandaloneApi(
       JSON.stringify(
         {
           exportedAt: new Date().toISOString(),
-          app: 'Lokal Studio (Android Standalone)',
+          app: 'Lokal Studio (Standalone)',
           ...toPublicSnapshot(state),
         },
         null,
@@ -204,7 +384,15 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/settings' && method === 'POST') {
-    state.settings = { ...state.settings, ...(body as Partial<WorkspaceSettings>) };
+    const patch = body as Partial<WorkspaceSettings>;
+    state.settings = {
+      ...state.settings,
+      ...patch,
+      devicePermissions: {
+        ...state.settings.devicePermissions,
+        ...(patch.devicePermissions ?? {}),
+      },
+    };
     saveState(state);
     return jsonResponse({ settings: state.settings });
   }
@@ -222,7 +410,7 @@ async function handleStandaloneApi(
     if (idx >= 0) state.chats[idx] = session;
     else state.chats.unshift(session);
     saveState(state);
-    return jsonResponse({ chat: session });
+    return jsonResponse({ session });
   }
 
   if (urlPath.startsWith('/api/chat/session/') && method === 'DELETE') {
@@ -230,7 +418,169 @@ async function handleStandaloneApi(
     state.chats = state.chats.filter((c) => c.id !== id);
     if (!state.chats.length) state.chats = createSeedState().chats;
     saveState(state);
-    return jsonResponse({ ok: true });
+    return jsonResponse({ deleted: true });
+  }
+
+  if (urlPath === '/api/chat/send' && method === 'POST') {
+    const sessionId = String(body.sessionId ?? '');
+    const message = String(body.message ?? '').trim();
+    const session = state.chats.find((c) => c.id === sessionId);
+    if (!session || !message) {
+      return jsonResponse({ error: 'Chat session not found or empty message.' }, 400);
+    }
+
+    const defaultConn = state.connectors.find((c) => c.isDefault && c.isActive);
+    const targetConnId =
+      session.connectorId ?? (session.aiMode === 'Auto' && defaultConn ? defaultConn.id : null);
+    const activeConn = targetConnId
+      ? state.connectors.find((c) => c.id === targetConnId)
+      : undefined;
+
+    if (!activeConn) {
+      return jsonResponse(
+        {
+          error:
+            'Cloud Gemini API requires an online Node server. Switching to On-Device Local AI or configure a Universal Connector.',
+          offlineFallbackRecommended: true,
+        },
+        503
+      );
+    }
+
+    try {
+      const result = await callConnectorDirectly({
+        rawFetch,
+        connector: activeConn,
+        history: session.messages,
+        userMessage: message,
+        systemInstruction: session.systemInstruction,
+      });
+      const userMsg: ChatMessage = {
+        id: `msg-${Date.now()}-u`,
+        role: 'user',
+        content: message,
+        createdAt: Date.now(),
+      };
+      const brainUsed = `${activeConn.name} · ${activeConn.modelName}`;
+      const assistantMsg: ChatMessage = {
+        id: `msg-${Date.now()}-a`,
+        role: 'assistant',
+        content: result.replyText,
+        modelUsed: brainUsed,
+        connectorId: activeConn.id,
+        tokensUsed: result.tokensUsed,
+        costEstimate: result.costEstimate,
+        crossCheck: runCrossCheckVerification({
+          claimsCount: 3,
+          sandboxFiles: state.sandboxFiles,
+          brainUsed,
+          costUsd: result.costEstimate,
+        }),
+        createdAt: Date.now(),
+      };
+      const updatedSession: ChatSession = {
+        ...session,
+        title:
+          session.title === 'New Chat' || session.title === 'Studio Assistant Session'
+            ? message.split(/\s+/).slice(0, 5).join(' ')
+            : session.title,
+        messages: [...session.messages, userMsg, assistantMsg],
+        updatedAt: Date.now(),
+      };
+      const idx = state.chats.findIndex((c) => c.id === updatedSession.id);
+      if (idx >= 0) state.chats[idx] = updatedSession;
+      saveState(state);
+      return jsonResponse({
+        session: updatedSession,
+        thinkingScore: calculateThinkingScore(message, session.attachments.length > 0),
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error:
+            err instanceof Error
+              ? `Direct connector request failed (${err.message}). If this endpoint blocks browser CORS, switch to Local AI mode.`
+              : 'Connector request failed offline.',
+        },
+        502
+      );
+    }
+  }
+
+  if (urlPath === '/api/campaigns/generate' && method === 'POST') {
+    const connectorId = body.connectorId ? String(body.connectorId) : null;
+    const prompt = String(body.prompt ?? '').trim();
+    if (!prompt) return jsonResponse({ error: 'Campaign prompt is required.' }, 400);
+    const activeConn = connectorId
+      ? state.connectors.find((c) => c.id === connectorId)
+      : undefined;
+    if (!activeConn) {
+      return jsonResponse(
+        {
+          error:
+            'Cloud Gemini campaign generation is offline in standalone APK mode. Switch text engine to Local AI or connect a LAN/API endpoint.',
+          offlineFallbackRecommended: true,
+        },
+        503
+      );
+    }
+    try {
+      const result = await callConnectorDirectly({
+        rawFetch,
+        connector: activeConn,
+        history: [],
+        systemInstruction:
+          'Return ONLY valid JSON with keys: subjectLines (array of 3 strings), preheader (string), headline (string), bodyCopy (string), ctaLabel (string), visualPrompt (string). No markdown fences.',
+        userMessage: `Prompt: ${prompt}\nAudience: ${String(body.audience ?? '')}\nTone: ${String(body.tone ?? '')}\nChannel: ${String(body.channel ?? 'Email Launch')}`,
+      });
+      const cleaned = result.replyText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+      let parsed: Partial<CampaignBundle> = {};
+      try {
+        parsed = JSON.parse(cleaned || '{}') as Partial<CampaignBundle>;
+      } catch {
+        parsed = { headline: 'Campaign Draft', bodyCopy: result.replyText };
+      }
+      const campaign: CampaignBundle = {
+        id: `cmp-${Date.now().toString(36)}`,
+        prompt,
+        audience: String(body.audience ?? ''),
+        tone: String(body.tone ?? 'Clear and engaging'),
+        channel: (body.channel as CampaignBundle['channel']) ?? 'Email Launch',
+        textModel: `${activeConn.name} · ${activeConn.modelName}`,
+        connectorId: activeConn.id,
+        subjectLines: parsed.subjectLines?.length ? parsed.subjectLines : ['Launch Release'],
+        selectedSubjectIndex: 0,
+        preheader: parsed.preheader ?? '',
+        headline: parsed.headline ?? 'Campaign Headline',
+        bodyCopy: parsed.bodyCopy ?? result.replyText,
+        ctaLabel: parsed.ctaLabel ?? 'Explore Now',
+        ctaUrl: 'https://example.com/launch',
+        visualPrompt: parsed.visualPrompt ?? prompt,
+        imageUrl: null,
+        imageError: 'Cloud image generation requires online server; showing offline preview card.',
+        imageSize: (body.imageSize as CampaignBundle['imageSize']) ?? '1K',
+        aspectRatio: (body.aspectRatio as CampaignBundle['aspectRatio']) ?? '16:9',
+        createdAt: Date.now(),
+        crossCheck: runCrossCheckVerification({
+          claimsCount: 4,
+          sandboxFiles: state.sandboxFiles,
+          brainUsed: `${activeConn.name} · ${activeConn.modelName}`,
+          costUsd: result.costEstimate,
+        }),
+      };
+      state.campaigns.unshift(campaign);
+      saveState(state);
+      return jsonResponse({ campaign });
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Offline connector campaign failed.' },
+        502
+      );
+    }
   }
 
   if (urlPath === '/api/campaigns/update' && method === 'POST') {
@@ -246,7 +596,7 @@ async function handleStandaloneApi(
     const id = decodeURIComponent(urlPath.replace('/api/campaigns/', ''));
     state.campaigns = state.campaigns.filter((c) => c.id !== id);
     saveState(state);
-    return jsonResponse({ ok: true });
+    return jsonResponse({ deleted: true });
   }
 
   if (urlPath === '/api/prompts' && method === 'POST') {
@@ -266,73 +616,77 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/sandbox/file' && method === 'POST') {
-    const filePath = String(body.filePath ?? '');
+    const safePath = normalizeClientSandboxPath(String(body.filePath ?? ''));
     const content = String(body.content ?? '');
-    if (!filePath.startsWith('/LokalStudio/')) {
-      return jsonResponse({ error: 'Path must stay inside /LokalStudio/ sandbox.' }, 403);
+    if (!safePath) {
+      return jsonResponse({ error: 'Normalized path must stay inside /LokalStudio/ sandbox.' }, 403);
     }
-    const existing = state.sandboxFiles.find((f) => f.path === filePath);
+    const existing = state.sandboxFiles.find((f) => f.path === safePath);
+    let backup;
     if (existing) {
-      state.backups.unshift({
+      backup = {
         id: `bak-${Date.now()}`,
-        originalPath: filePath,
+        originalPath: safePath,
         backupPath: `/LokalStudio/.backups/${Date.now()}-${existing.name}`,
         previousContent: existing.content,
         createdAt: Date.now(),
         taskId: String(body.taskId ?? 'manual'),
-      });
+      };
+      state.backups.unshift(backup);
     }
     const updated: SandboxFile = {
-      path: filePath,
-      name: filePath.split('/').pop() || 'file.txt',
+      path: safePath,
+      name: safePath.split('/').pop() || 'file.txt',
       content,
       sizeBytes: new Blob([content]).size,
       updatedAt: Date.now(),
     };
     state.sandboxFiles = [
       updated,
-      ...state.sandboxFiles.filter((f) => f.path !== filePath),
+      ...state.sandboxFiles.filter((f) => f.path !== safePath),
     ];
     saveState(state);
-    return jsonResponse({ file: updated });
+    return jsonResponse({ file: updated, backup });
   }
 
   if (urlPath === '/api/sandbox/file' && method === 'DELETE') {
-    const filePath = String(body.filePath ?? '');
-    const existing = state.sandboxFiles.find((f) => f.path === filePath);
-    if (existing) {
-      state.backups.unshift({
-        id: `bak-${Date.now()}`,
-        originalPath: filePath,
-        backupPath: `/LokalStudio/.backups/${Date.now()}-${existing.name}`,
-        previousContent: existing.content,
-        createdAt: Date.now(),
-        taskId: 'delete',
-      });
-    }
-    state.sandboxFiles = state.sandboxFiles.filter((f) => f.path !== filePath);
+    const safePath = normalizeClientSandboxPath(String(body.filePath ?? ''));
+    if (!safePath) return jsonResponse({ error: 'Valid /LokalStudio/ filePath required.' }, 400);
+    const existing = state.sandboxFiles.find((f) => f.path === safePath);
+    if (!existing) return jsonResponse({ error: 'File not found.' }, 404);
+    const backup = {
+      id: `bak-${Date.now()}`,
+      originalPath: safePath,
+      backupPath: `/LokalStudio/.backups/${Date.now()}-${existing.name}`,
+      previousContent: existing.content,
+      createdAt: Date.now(),
+      taskId: 'delete',
+    };
+    state.backups.unshift(backup);
+    state.sandboxFiles = state.sandboxFiles.filter((f) => f.path !== safePath);
     saveState(state);
-    return jsonResponse({ ok: true });
+    return jsonResponse({ deleted: true, backup });
   }
 
   if (urlPath === '/api/sandbox/restore' && method === 'POST') {
     const backupId = String(body.backupId ?? '');
     const bak = state.backups.find((b) => b.id === backupId);
-    if (bak) {
-      const restored: SandboxFile = {
-        path: bak.originalPath,
-        name: bak.originalPath.split('/').pop() || 'file.txt',
-        content: bak.previousContent,
-        sizeBytes: new Blob([bak.previousContent]).size,
-        updatedAt: Date.now(),
-      };
-      state.sandboxFiles = [
-        restored,
-        ...state.sandboxFiles.filter((f) => f.path !== bak.originalPath),
-      ];
-      saveState(state);
+    if (!bak) {
+      return jsonResponse({ error: 'Backup not found.' }, 404);
     }
-    return jsonResponse({ ok: true });
+    const restored: SandboxFile = {
+      path: bak.originalPath,
+      name: bak.originalPath.split('/').pop() || 'file.txt',
+      content: bak.previousContent,
+      sizeBytes: new Blob([bak.previousContent]).size,
+      updatedAt: Date.now(),
+    };
+    state.sandboxFiles = [
+      restored,
+      ...state.sandboxFiles.filter((f) => f.path !== bak.originalPath),
+    ];
+    saveState(state);
+    return jsonResponse({ file: restored });
   }
 
   if (urlPath === '/api/agent/task' && method === 'POST') {
@@ -345,9 +699,10 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/agent/emergency-stop' && method === 'POST') {
+    state.settings.emergencyStopped = true;
     state.agentTasks = state.agentTasks.map((t) =>
-      t.status === 'Running' || t.status === 'Waiting Approval'
-        ? { ...t, status: 'Cancelled' }
+      t.status === 'Running' || t.status === 'Waiting Approval' || t.status === 'Planning'
+        ? { ...t, status: 'Cancelled', updatedAt: Date.now() }
         : t
     );
     saveState(state);
@@ -435,13 +790,24 @@ async function handleStandaloneApi(
           stream: false,
         }),
       });
-      const json = await resp.json();
+      const rawText = await resp.text();
+      let json: {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { total_tokens?: number };
+        model?: string;
+        error?: { message?: string };
+      } = {};
+      try {
+        json = JSON.parse(rawText) as typeof json;
+      } catch {
+        return jsonResponse({ error: `Non-JSON response from ${baseUrl}` }, 502);
+      }
       if (!resp.ok) return jsonResponse(json, resp.status);
       const replyText = json?.choices?.[0]?.message?.content ?? '';
       return jsonResponse({
         replyText,
         tokensUsed: Number(json?.usage?.total_tokens ?? 0),
-        modelUsed: String(body.model ?? 'localhost'),
+        model: json?.model || String(body.model ?? 'localhost'),
       });
     } catch (err) {
       return jsonResponse(
@@ -456,26 +822,152 @@ async function handleStandaloneApi(
     }
   }
 
+  if (urlPath === '/api/connectors/fetch-models' && method === 'POST') {
+    const baseUrl = String(body.baseUrl ?? '');
+    const providerPreset = (body.providerPreset as ProviderPresetName) ?? 'Custom';
+    const norm = normalizeBaseUrl(baseUrl, '/models', providerPreset);
+    if (!norm.isValid) {
+      return jsonResponse({ models: [], modelsUrl: '', error: norm.error });
+    }
+    const connectorId = body.connectorId ? String(body.connectorId) : '';
+    const resolvedKey =
+      String(body.apiKey ?? '') ||
+      (connectorId ? state.connectors.find((c) => c.id === connectorId)?.localApiKey ?? '' : '');
+    const modelsUrl = `${norm.normalizedBaseUrl.split('?')[0]}/models`;
+    try {
+      const res = await rawFetch(modelsUrl, {
+        method: 'GET',
+        headers: buildConnectorHeaders(
+          (body.authHeaderType as AuthHeaderType) ?? 'Bearer',
+          resolvedKey,
+          Array.isArray(body.customHeaders)
+            ? (body.customHeaders as Array<{ key: string; value: string }>)
+            : [],
+          providerPreset
+        ),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        return jsonResponse({ models: [], modelsUrl, error: `HTTP ${res.status}: ${text.slice(0, 140)}` });
+      }
+      const json = JSON.parse(text) as {
+        data?: Array<{ id?: string }>;
+        models?: Array<{ id?: string; name?: string }>;
+      };
+      const models =
+        json.data?.map((m) => m.id).filter((x): x is string => Boolean(x)) ??
+        json.models?.map((m) => m.id || m.name).filter((x): x is string => Boolean(x)) ??
+        [];
+      return jsonResponse({ models: models.slice(0, 80), modelsUrl });
+    } catch (err) {
+      return jsonResponse({
+        models: [],
+        modelsUrl,
+        error:
+          err instanceof Error
+            ? `Direct fetch blocked or unreachable (${err.message})`
+            : 'Unable to reach endpoint directly.',
+      });
+    }
+  }
+
+  if (urlPath === '/api/connectors/test' && method === 'POST') {
+    const connectorId = body.connectorId ? String(body.connectorId) : '';
+    const existingConn = connectorId
+      ? state.connectors.find((c) => c.id === connectorId)
+      : undefined;
+    const tempConn: StandaloneConnector = {
+      id: connectorId || 'test',
+      name: 'Test',
+      providerPreset: (body.providerPreset as ProviderPresetName) ?? 'Custom',
+      baseUrl: String(body.baseUrl ?? ''),
+      endpointPath: String(body.endpointPath ?? '/chat/completions'),
+      authHeaderType: (body.authHeaderType as AuthHeaderType) ?? 'Bearer',
+      maskedKeyPreview: '',
+      hasApiKey: true,
+      modelName: String(body.modelName ?? ''),
+      availableModels: [],
+      customHeaders: Array.isArray(body.customHeaders)
+        ? (body.customHeaders as Array<{ key: string; value: string }>)
+        : [],
+      temperature: 0,
+      maxTokens: 16,
+      timeoutSec: Number(body.timeoutSec ?? 25),
+      supportsTools: false,
+      supportsVision: false,
+      isActive: true,
+      isDefault: false,
+      lastTestStatus: 'UNTESTED',
+      totalTokensUsed: 0,
+      totalCostEstimate: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      localApiKey: String(body.apiKey ?? '') || existingConn?.localApiKey || '',
+    };
+    const started = Date.now();
+    try {
+      const result = await callConnectorDirectly({
+        rawFetch,
+        connector: tempConn,
+        history: [],
+        userMessage: 'Hello, test connection',
+        systemInstruction: 'Reply concisely with OK.',
+      });
+      return jsonResponse({
+        status: 'OK',
+        latencyMs: result.latencyMs,
+        fullUrl: tempConn.baseUrl + tempConn.endpointPath,
+        modelsFound: [],
+        modelListed: false,
+        responsePreview: result.replyText.slice(0, 180),
+        message: `Direct device connection OK (${result.latencyMs}ms).`,
+      });
+    } catch (err) {
+      return jsonResponse({
+        status: 'FAILED',
+        latencyMs: Date.now() - started,
+        fullUrl: tempConn.baseUrl + tempConn.endpointPath,
+        modelsFound: [],
+        modelListed: false,
+        responsePreview: '',
+        message:
+          err instanceof Error
+            ? `Direct test failed (${err.message}). If provider forbids browser CORS, use a CORS-enabled gateway or Local AI.`
+            : 'Direct test failed.',
+      });
+    }
+  }
+
   if (urlPath === '/api/connectors' && method === 'POST') {
     const incoming = body as Record<string, unknown>;
+    const rawBaseUrl = String(incoming.baseUrl ?? '');
+    const providerPreset =
+      (incoming.providerPreset as ConnectorConfig['providerPreset']) ?? 'Custom';
+    const endpointPath = String(incoming.endpointPath ?? '/chat/completions');
+    const norm = normalizeBaseUrl(rawBaseUrl, endpointPath, providerPreset);
+    if (!norm.isValid) {
+      return jsonResponse({ error: norm.error ?? 'Invalid Base URL.' }, 400);
+    }
+
     const id = String(incoming.id ?? `conn-${Date.now()}`);
-    const apiKey = String(incoming.apiKey ?? '');
+    const apiKey = String(incoming.apiKey ?? '').trim();
     const existing = state.connectors.find((c) => c.id === id);
     const now = Date.now();
     const saved: StandaloneConnector = {
       id,
-      name: String(incoming.name ?? 'Custom Connector'),
-      providerPreset:
-        (incoming.providerPreset as ConnectorConfig['providerPreset']) ?? 'Custom OpenAI-Compatible',
-      baseUrl: String(incoming.baseUrl ?? ''),
-      endpointPath: String(incoming.endpointPath ?? '/chat/completions'),
+      name: String(incoming.name ?? 'Custom Connector').trim(),
+      providerPreset,
+      baseUrl: norm.normalizedBaseUrl,
+      endpointPath,
       authHeaderType:
         (incoming.authHeaderType as ConnectorConfig['authHeaderType']) ?? 'Bearer',
       maskedKeyPreview: apiKey
-        ? `${apiKey.slice(0, 3)}...${apiKey.slice(-4)}`
+        ? apiKey.length <= 7
+          ? `${apiKey.slice(0, 2)}...`
+          : `${apiKey.slice(0, 3)}...${apiKey.slice(-4)}`
         : existing?.maskedKeyPreview ?? 'none',
       hasApiKey: Boolean(apiKey || existing?.localApiKey),
-      modelName: String(incoming.modelName ?? ''),
+      modelName: String(incoming.modelName ?? '').trim(),
       availableModels: Array.isArray(incoming.availableModels)
         ? (incoming.availableModels as string[])
         : existing?.availableModels ?? [],
@@ -487,7 +979,7 @@ async function handleStandaloneApi(
       timeoutSec: Number(incoming.timeoutSec ?? existing?.timeoutSec ?? 30),
       supportsTools: Boolean(incoming.supportsTools ?? existing?.supportsTools ?? false),
       supportsVision: Boolean(incoming.supportsVision ?? existing?.supportsVision ?? false),
-      isDefault: Boolean(incoming.isDefault),
+      isDefault: Boolean(incoming.isDefault ?? (state.connectors.length === 0)),
       isActive: incoming.isActive !== false,
       lastTestStatus: existing?.lastTestStatus ?? 'UNTESTED',
       lastLatencyMs: existing?.lastLatencyMs,
@@ -503,7 +995,7 @@ async function handleStandaloneApi(
     }
     const idx = state.connectors.findIndex((c) => c.id === id);
     if (idx >= 0) state.connectors[idx] = saved;
-    else state.connectors.push(saved);
+    else state.connectors.unshift(saved);
     saveState(state);
     const { localApiKey: _omit, ...publicConn } = saved;
     return jsonResponse({ connector: publicConn });
@@ -525,13 +1017,14 @@ async function handleStandaloneApi(
     const id = decodeURIComponent(urlPath.replace('/api/connectors/', ''));
     state.connectors = state.connectors.filter((c) => c.id !== id);
     saveState(state);
-    return jsonResponse({ ok: true });
+    return jsonResponse({ deleted: true });
   }
 
   return jsonResponse(
     {
       error:
-        'Cloud backend endpoints require a running Node server. Switch to Local AI mode (WebGPU / CPU WASM / Termux localhost) to run 100% offline inside the Android APK.',
+        'This cloud endpoint requires a running Node server. Switch to Local AI mode (WebGPU / CPU WASM / localhost) to run offline.',
+      offlineFallbackRecommended: true,
     },
     503
   );

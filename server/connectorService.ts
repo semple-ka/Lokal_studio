@@ -33,8 +33,10 @@ function buildHeaders(
   }
 
   for (const h of customHeaders) {
-    if (h.key.trim() && h.value.trim()) {
-      headers[h.key.trim()] = h.value.trim();
+    const cleanKey = h.key.replace(/[\r\n]/g, '').trim();
+    const cleanVal = h.value.replace(/[\r\n]/g, '').trim();
+    if (cleanKey && cleanVal) {
+      headers[cleanKey] = cleanVal;
     }
   }
 
@@ -90,7 +92,16 @@ export async function fetchModelsFromConnector(params: {
     if (!res.ok) {
       return { models: [], modelsUrl, error: mapHttpError(res.status, text, modelsUrl) };
     }
-    const json = JSON.parse(text) as { data?: Array<{ id?: string }>; models?: Array<{ name?: string; id?: string }> };
+    let json: { data?: Array<{ id?: string }>; models?: Array<{ name?: string; id?: string }> };
+    try {
+      json = JSON.parse(text) as typeof json;
+    } catch {
+      return {
+        models: [],
+        modelsUrl,
+        error: `Endpoint returned non-JSON response (${text.slice(0, 120).replace(/\s+/g, ' ')})`,
+      };
+    }
     const list =
       json.data?.map((m) => m.id).filter((x): x is string => Boolean(x)) ??
       json.models?.map((m) => m.id || m.name).filter((x): x is string => Boolean(x)) ??
@@ -312,7 +323,7 @@ export async function sendChatViaConnector(params: {
       throw new Error(mapHttpError(res.status, text, norm.fullEndpointUrl));
     }
 
-    const parsed = JSON.parse(text) as {
+    let parsed: {
       choices?: Array<{ message?: { content?: string } }>;
       content?: Array<{ text?: string }>;
       usage?: {
@@ -323,6 +334,13 @@ export async function sendChatViaConnector(params: {
         output_tokens?: number;
       };
     };
+    try {
+      parsed = JSON.parse(text) as typeof parsed;
+    } catch {
+      throw new Error(
+        `Connector returned invalid JSON (${text.slice(0, 140).replace(/\s+/g, ' ')}). Verify Base URL and Endpoint Path.`
+      );
+    }
 
     const replyText =
       parsed.choices?.[0]?.message?.content ??

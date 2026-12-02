@@ -18,10 +18,28 @@ function getGeminiClient(): GoogleGenAI {
     apiKey,
     httpOptions: {
       headers: {
-        'User-Agent': 'lokal-studio',
+        'User-Agent': 'aistudio-build',
       },
     },
   });
+}
+
+async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const transient = /429|503|502|504|RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
+      if (!transient || attempt === maxRetries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
+    }
+  }
+  throw lastErr;
 }
 
 export function formatGeminiError(error: unknown): { status: number; message: string } {
@@ -90,54 +108,72 @@ Target Audience: ${params.audience || 'General professionals and customers'}
 Tone: ${params.tone || 'Confident, clear, and engaging'}
 Channel Format: ${params.channel || 'Email Launch'}`;
 
-  const response = await ai.models.generateContent({
-    model: params.model || 'gemini-4-hydrogen',
-    contents: userPrompt,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          subjectLines: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Three distinct subject line options.',
+  const response = await withGeminiRetry(() =>
+    ai.models.generateContent({
+      model: params.model || 'gemini-4-hydrogen',
+      contents: userPrompt,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            subjectLines: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: 'Three distinct subject line options.',
+            },
+            preheader: {
+              type: Type.STRING,
+              description: 'Short inbox preview text.',
+            },
+            headline: {
+              type: Type.STRING,
+              description: 'Primary hero headline.',
+            },
+            bodyCopy: {
+              type: Type.STRING,
+              description: 'Complete multi-paragraph campaign body copy.',
+            },
+            ctaLabel: {
+              type: Type.STRING,
+              description: 'Call-to-action button label.',
+            },
+            visualPrompt: {
+              type: Type.STRING,
+              description: 'Detailed prompt for generating the accompanying campaign visual.',
+            },
           },
-          preheader: {
-            type: Type.STRING,
-            description: 'Short inbox preview text.',
-          },
-          headline: {
-            type: Type.STRING,
-            description: 'Primary hero headline.',
-          },
-          bodyCopy: {
-            type: Type.STRING,
-            description: 'Complete multi-paragraph campaign body copy.',
-          },
-          ctaLabel: {
-            type: Type.STRING,
-            description: 'Call-to-action button label.',
-          },
-          visualPrompt: {
-            type: Type.STRING,
-            description: 'Detailed prompt for generating the accompanying campaign visual.',
-          },
+          required: [
+            'subjectLines',
+            'preheader',
+            'headline',
+            'bodyCopy',
+            'ctaLabel',
+            'visualPrompt',
+          ],
         },
-        required: [
-          'subjectLines',
-          'preheader',
-          'headline',
-          'bodyCopy',
-          'ctaLabel',
-          'visualPrompt',
-        ],
       },
-    },
-  });
+    })
+  );
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<GeneratedCampaignCopy>;
+  const rawJson = (response.text ?? '{}')
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  let parsed: Partial<GeneratedCampaignCopy> = {};
+  try {
+    parsed = JSON.parse(rawJson || '{}') as Partial<GeneratedCampaignCopy>;
+  } catch {
+    parsed = {
+      headline: 'Campaign Draft',
+      bodyCopy: (response.text ?? '').trim() || params.prompt,
+      visualPrompt: params.prompt,
+    };
+  }
+
   const usage = response.usageMetadata;
   const tokensUsed =
     (usage?.promptTokenCount ?? 0) + (usage?.candidatesTokenCount ?? 0);
@@ -163,22 +199,24 @@ export async function generateVisualWithGeminiProImage(params: {
 }): Promise<{ imageUrl: string; captionText?: string }> {
   const ai = getGeminiClient();
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3-pro-image-preview',
-    contents: {
-      parts: [
-        {
-          text: params.prompt,
-        },
-      ],
-    },
-    config: {
-      imageConfig: {
-        aspectRatio: params.aspectRatio || '16:9',
-        imageSize: params.imageSize || '1K',
+  const response = await withGeminiRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-3-pro-image',
+      contents: {
+        parts: [
+          {
+            text: params.prompt,
+          },
+        ],
       },
-    },
-  });
+      config: {
+        imageConfig: {
+          aspectRatio: params.aspectRatio || '16:9',
+          imageSize: params.imageSize || '1K',
+        },
+      },
+    })
+  );
 
   let imageUrl = '';
   let captionText = '';
@@ -252,9 +290,11 @@ export async function runGeminiChatTurn(params: {
     },
   });
 
-  const response = await chat.sendMessage({
-    message: params.userMessage,
-  });
+  const response = await withGeminiRetry(() =>
+    chat.sendMessage({
+      message: params.userMessage,
+    })
+  );
 
   const rawText = (response.text ?? '').trim();
   let thinkingContent: string | undefined;

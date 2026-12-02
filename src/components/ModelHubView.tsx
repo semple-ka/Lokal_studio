@@ -84,6 +84,7 @@ export const ModelHubView: React.FC<ModelHubViewProps> = ({
   );
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [isProbing, setIsProbing] = useState(false);
 
   const tierSpec = DEVICE_TIER_SPECS[settings.deviceTier];
   const lowRam = isLowRangeHardware(settings);
@@ -102,11 +103,15 @@ export const ModelHubView: React.FC<ModelHubViewProps> = ({
 
   async function saveRegistry(next: ModelRegistryEntry[]) {
     onModelsUpdated(next);
-    await apiFetch('/api/models/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ models: next }),
-    });
+    try {
+      await apiFetch('/api/models/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ models: next }),
+      });
+    } catch {
+      onToast('Updated local registry; server sync failed.');
+    }
   }
 
   async function handleLoadAndActivate(model: ModelRegistryEntry) {
@@ -143,27 +148,35 @@ export const ModelHubView: React.FC<ModelHubViewProps> = ({
   async function handleInspectLocalFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.name.endsWith('.safetensors')) {
-      setUploadNotice(
-        `Detected ${file.name} (${(file.size / 1e6).toFixed(1)} MB). Convert to GGUF first: llama-quantize ${file.name.replace(
-          '.safetensors',
-          '-FP16.gguf'
-        )} model-Q4_K_M.gguf Q4_K_M`
-      );
-    } else if (file.name.endsWith('.gguf')) {
-      setUploadNotice(`Loading ${file.name} (${(file.size / 1e6).toFixed(1)} MB) into browser WASM...`);
-      const ok = await loadCustomGgufFile(file);
-      if (ok) {
-        setUploadNotice(`${file.name} loaded into WASM GGUF runtime and ready for inference.`);
+    setErrorBanner(null);
+    try {
+      if (file.name.endsWith('.safetensors')) {
+        setUploadNotice(
+          `Detected ${file.name} (${(file.size / 1e6).toFixed(1)} MB). Convert to GGUF first: llama-quantize ${file.name.replace(
+            '.safetensors',
+            '-FP16.gguf'
+          )} model-Q4_K_M.gguf Q4_K_M`
+        );
+      } else if (file.name.endsWith('.gguf')) {
+        setUploadNotice(`Loading ${file.name} (${(file.size / 1e6).toFixed(1)} MB) into browser WASM...`);
+        const ok = await loadCustomGgufFile(file);
+        if (ok) {
+          setUploadNotice(`${file.name} loaded into WASM GGUF runtime and ready for inference.`);
+        } else {
+          setErrorBanner(`Failed to initialize ${file.name} inside WASM runtime.`);
+        }
+      } else if (file.name.endsWith('.onnx')) {
+        setUploadNotice(
+          `Validated ${file.name} (${(file.size / 1e6).toFixed(1)} MB) embedding module.`
+        );
+      } else {
+        setUploadNotice('Unsupported format. Upload .gguf, .onnx, or .safetensors.');
       }
-    } else if (file.name.endsWith('.onnx')) {
-      setUploadNotice(
-        `Validated ${file.name} (${(file.size / 1e6).toFixed(1)} MB) embedding module.`
-      );
-    } else {
-      setUploadNotice('Unsupported format. Upload .gguf, .onnx, or .safetensors.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to load model file.');
+    } finally {
+      e.target.value = '';
     }
-    e.target.value = '';
   }
 
   const activeQuant = activeModel
@@ -252,11 +265,19 @@ export const ModelHubView: React.FC<ModelHubViewProps> = ({
 
           <button
             type="button"
-            onClick={() => reprobeEngines()}
-            className="min-h-[44px] min-[600px]:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 rounded-xl border border-[#232C3B] bg-[#090C10] hover:border-[#334155] text-xs font-mono text-[#CBD5E1] whitespace-nowrap"
+            disabled={isProbing}
+            onClick={async () => {
+              setIsProbing(true);
+              try {
+                await reprobeEngines(true);
+              } finally {
+                setIsProbing(false);
+              }
+            }}
+            className="min-h-[44px] min-[600px]:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 rounded-xl border border-[#232C3B] bg-[#090C10] hover:border-[#334155] disabled:opacity-60 text-xs font-mono text-[#CBD5E1] whitespace-nowrap"
           >
-            <RefreshCw className="w-3.5 h-3.5 text-[#60A5FA]" />
-            Probe Engines
+            <RefreshCw className={`w-3.5 h-3.5 text-[#60A5FA] ${isProbing ? 'animate-spin' : ''}`} />
+            {isProbing ? 'Probing...' : 'Probe Engines'}
           </button>
 
           <label className="cursor-pointer min-h-[44px] min-[600px]:min-h-[38px] flex items-center justify-center gap-1.5 px-3 rounded-xl border border-[#232C3B] bg-[#090C10] hover:border-[#334155] text-xs font-medium text-[#E2E8F0] whitespace-nowrap">

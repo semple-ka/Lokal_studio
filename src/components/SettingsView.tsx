@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Cpu, Download, HardDrive, Settings as SettingsIcon } from 'lucide-react';
 import type {
   AiRouterMode,
@@ -16,6 +16,7 @@ import {
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { useLocalAi } from '../lib/LocalAiContext';
 import { apiFetch } from '../lib/standaloneWorkspace';
+import { downloadFileSafely } from '../lib/browserUtils';
 
 interface SettingsViewProps {
   settings: WorkspaceSettings;
@@ -46,6 +47,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const total890 = STORAGE_BREAKDOWN_890MB.reduce((acc, x) => acc + x.sizeMb, 0);
   const monthlySpend = connectors.reduce((acc, c) => acc + c.totalCostEstimate, 0);
+
+  const [costLimitDraft, setCostLimitDraft] = useState(
+    String(settings.monthlyCostLimitUsd)
+  );
+  const [freeRamDraft, setFreeRamDraft] = useState(String(settings.freeRamGb));
+  const debounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setCostLimitDraft(String(settings.monthlyCostLimitUsd));
+  }, [settings.monthlyCostLimitUsd]);
+
+  useEffect(() => {
+    setFreeRamDraft(String(settings.freeRamGb));
+  }, [settings.freeRamGb]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current);
+      }
+    };
+  }, []);
+
+  function commitNumericPatch(patch: Partial<WorkspaceSettings>) {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      void onUpdateSettings(patch);
+    }, 450);
+  }
 
   async function handleTierChange(tier: DeviceTier) {
     const spec = DEVICE_TIER_SPECS[tier];
@@ -209,10 +242,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             type="number"
             min={1}
             step={1}
-            value={settings.monthlyCostLimitUsd}
-            onChange={(e) =>
-              onUpdateSettings({ monthlyCostLimitUsd: Number(e.target.value) })
-            }
+            value={costLimitDraft}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setCostLimitDraft(raw);
+              const parsed = Number(raw);
+              if (Number.isFinite(parsed) && parsed >= 1) {
+                commitNumericPatch({ monthlyCostLimitUsd: parsed });
+              }
+            }}
+            onBlur={() => {
+              const safeVal = Math.max(1, Number(costLimitDraft) || 1);
+              setCostLimitDraft(String(safeVal));
+              void onUpdateSettings({ monthlyCostLimitUsd: safeVal });
+            }}
             className="w-full min-h-[48px] rounded-xl bg-[#090C10] border border-[#232C3B] px-3 text-[13px] font-mono tabular-nums text-[#F1F5F9]"
           />
         </div>
@@ -246,10 +289,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             min={0.5}
             max={64}
             step={0.1}
-            value={settings.freeRamGb}
+            value={freeRamDraft}
             onChange={(e) => {
-              const val = Math.max(0.5, Number(e.target.value) || 0.5);
-              onUpdateSettings({ freeRamGb: val });
+              const raw = e.target.value;
+              setFreeRamDraft(raw);
+              const parsed = Number(raw);
+              if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 64) {
+                commitNumericPatch({ freeRamGb: parsed });
+              }
+            }}
+            onBlur={() => {
+              const safeVal = Math.min(64, Math.max(0.5, Number(freeRamDraft) || 0.5));
+              setFreeRamDraft(String(safeVal));
+              void onUpdateSettings({ freeRamGb: safeVal });
             }}
             className="w-full min-h-[48px] rounded-xl bg-[#090C10] border border-[#232C3B] px-3 text-[13px] font-mono tabular-nums text-[#F1F5F9]"
           />
@@ -359,14 +411,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onClick={async () => {
               try {
                 const res = await apiFetch('/api/workspace/export');
-                const blob = await res.blob();
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = 'lokal-studio-workspace.json';
-                a.click();
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
-                onToast('Exported workspace JSON backup.');
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const jsonText = await res.text();
+                const result = await downloadFileSafely({
+                  filename: 'lokal-studio-workspace.json',
+                  content: jsonText,
+                  mimeType: 'application/json;charset=utf-8',
+                });
+                if (result === 'downloaded') onToast('Exported workspace JSON backup.');
+                else if (result === 'copied') onToast('Copied workspace JSON to clipboard.');
+                else onToast('Unable to export workspace JSON.');
               } catch {
                 onToast('Unable to export workspace JSON.');
               }

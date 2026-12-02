@@ -22,6 +22,7 @@ import type {
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { useLocalAi } from '../lib/LocalAiContext';
 import { apiFetch } from '../lib/standaloneWorkspace';
+import { downloadFileSafely } from '../lib/browserUtils';
 
 interface AgentDeviceViewProps {
   sandboxFiles: SandboxFile[];
@@ -282,7 +283,7 @@ export const AgentDeviceView: React.FC<AgentDeviceViewProps> = ({
     onToast(`Approved and applied ${pendingApproval.targetPath}.`);
   }
 
-  function exportAuditCsv() {
+  async function exportAuditCsv() {
     const header =
       'id,task_id,tool_name,action,target_path,permission_result,user_decision,executed_at\n';
     const rows = auditLog
@@ -296,13 +297,14 @@ export const AgentDeviceView: React.FC<AgentDeviceViewProps> = ({
           ).toISOString()}"`
       )
       .join('\n');
-    const blob = new Blob([header + rows], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'lokal-studio-audit-log.csv';
-    link.click();
-    URL.revokeObjectURL(url);
+    const res = await downloadFileSafely({
+      filename: 'lokal-studio-audit-log.csv',
+      content: header + rows,
+      mimeType: 'text/csv;charset=utf-8',
+    });
+    if (res === 'downloaded') onToast('Exported audit log CSV.');
+    else if (res === 'copied') onToast('Copied audit log CSV to clipboard.');
+    else onToast('Unable to export CSV on this device.');
   }
 
   const combinedLogs = [

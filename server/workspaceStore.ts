@@ -32,6 +32,21 @@ interface PersistedData extends Omit<WorkspaceSnapshot, 'connectors'> {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const WORKSPACE_FILE = path.join(DATA_DIR, 'workspace.json');
 
+export function normalizeSandboxPath(rawPath: string): string | null {
+  if (!rawPath || typeof rawPath !== 'string') return null;
+  const replaced = rawPath.trim().replace(/\\/g, '/');
+  if (!replaced.startsWith('/')) return null;
+  const normalized = path.posix.normalize(replaced);
+  if (
+    !normalized.startsWith('/LokalStudio/') ||
+    normalized === '/LokalStudio/' ||
+    normalized.includes('\0')
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
 function deriveKey(): Buffer {
   const seed =
     process.env.CONNECTOR_ENCRYPTION_SECRET ||
@@ -228,7 +243,15 @@ function saveData(data: PersistedData): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  fs.writeFileSync(WORKSPACE_FILE, JSON.stringify(data, null, 2), 'utf8');
+  if (data.auditLog.length > 250) data.auditLog.length = 250;
+  if (data.deviceControlLog.length > 250) data.deviceControlLog.length = 250;
+  if (data.backups.length > 80) data.backups.length = 80;
+  if (data.campaigns.length > 100) data.campaigns.length = 100;
+  if (data.agentTasks.length > 100) data.agentTasks.length = 100;
+
+  const tmpFile = `${WORKSPACE_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpFile, WORKSPACE_FILE);
 }
 
 export function getPublicSnapshot(): WorkspaceSnapshot {
@@ -467,17 +490,21 @@ export function upsertSandboxFile(
   content: string,
   taskId: string = 'manual-edit'
 ): { file: SandboxFile; backup?: BackupEntry } {
+  const safePath = normalizeSandboxPath(filePath);
+  if (!safePath) {
+    throw new Error('Invalid sandbox path: must stay inside /LokalStudio/');
+  }
   const data = ensureLoaded();
   const now = Date.now();
-  const existingIdx = data.sandboxFiles.findIndex((f) => f.path === filePath);
+  const existingIdx = data.sandboxFiles.findIndex((f) => f.path === safePath);
   let backup: BackupEntry | undefined;
 
   if (existingIdx >= 0) {
     const prev = data.sandboxFiles[existingIdx];
     backup = {
       id: `bkp-${crypto.randomUUID().slice(0, 8)}`,
-      originalPath: filePath,
-      backupPath: `/LokalStudio/backups/${path.basename(filePath)}.${now}.bak`,
+      originalPath: safePath,
+      backupPath: `/LokalStudio/backups/${path.posix.basename(safePath)}.${now}.bak`,
       previousContent: prev.content,
       createdAt: now,
       taskId,
@@ -494,8 +521,8 @@ export function upsertSandboxFile(
   }
 
   const created: SandboxFile = {
-    path: filePath,
-    name: path.basename(filePath),
+    path: safePath,
+    name: path.posix.basename(safePath),
     content,
     sizeBytes: Buffer.byteLength(content, 'utf8'),
     updatedAt: now,
@@ -506,20 +533,22 @@ export function upsertSandboxFile(
 }
 
 export function deleteSandboxFile(filePath: string, taskId: string = 'manual-delete'): BackupEntry | null {
+  const safePath = normalizeSandboxPath(filePath);
+  if (!safePath) return null;
   const data = ensureLoaded();
-  const existing = data.sandboxFiles.find((f) => f.path === filePath);
+  const existing = data.sandboxFiles.find((f) => f.path === safePath);
   if (!existing) return null;
   const now = Date.now();
   const backup: BackupEntry = {
     id: `bkp-${crypto.randomUUID().slice(0, 8)}`,
-    originalPath: filePath,
-    backupPath: `/LokalStudio/backups/${path.basename(filePath)}.${now}.bak`,
+    originalPath: safePath,
+    backupPath: `/LokalStudio/backups/${path.posix.basename(safePath)}.${now}.bak`,
     previousContent: existing.content,
     createdAt: now,
     taskId,
   };
   data.backups.unshift(backup);
-  data.sandboxFiles = data.sandboxFiles.filter((f) => f.path !== filePath);
+  data.sandboxFiles = data.sandboxFiles.filter((f) => f.path !== safePath);
   saveData(data);
   return backup;
 }

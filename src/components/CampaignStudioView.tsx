@@ -24,7 +24,15 @@ import type {
 import { GEMINI_CHAT_MODELS, runCrossCheckVerification } from '../lib/studioLogic';
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { useLocalAi } from '../lib/LocalAiContext';
-import { apiFetch } from '../lib/standaloneWorkspace';
+import { apiFetch, isStandaloneOfflineMode } from '../lib/standaloneWorkspace';
+import {
+  copyTextSafely,
+  createOfflineVisualCardDataUrl,
+  downloadDataUrlSafely,
+  downloadFileSafely,
+  escapeHtml,
+  sanitizeHttpUrl,
+} from '../lib/browserUtils';
 
 interface CampaignStudioViewProps {
   campaigns: CampaignBundle[];
@@ -83,7 +91,9 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
   );
   const [tone, setTone] = useState('Crisp, editorial, confident');
   const [channel, setChannel] = useState<CampaignBundle['channel']>('Email Launch');
-  const [selectedBrain, setSelectedBrain] = useState<string>('gemini-4-hydrogen');
+  const [selectedBrain, setSelectedBrain] = useState<string>(() =>
+    isStandaloneOfflineMode() ? 'local-engine' : 'gemini-4-hydrogen'
+  );
   const [imageSize, setImageSize] = useState<ImageSizeOption>('1K');
   const [aspectRatio, setAspectRatio] = useState<AspectRatioOption>('16:9');
   const [visualStylePrompt, setVisualStylePrompt] = useState(
@@ -98,6 +108,21 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
   const [isRegeneratingImage, setIsRegeneratingImage] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const saveTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    if (initialPrompt.trim()) {
+      setPrompt(initialPrompt);
+    }
+  }, [initialPrompt]);
+
+  React.useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeCampaign =
     campaigns.find((c) => c.id === activeCampaignId) ?? campaigns[0] ?? null;
@@ -107,6 +132,101 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
     ? selectedBrain.replace('connector:', '')
     : null;
 
+  async function runLocalCampaignGeneration() {
+    const localCopy = await generateLocalCampaignCopy({
+      prompt: prompt.trim(),
+      audience: audience.trim(),
+      tone: tone.trim(),
+      channel,
+    });
+
+    const finalVisualPrompt = visualStylePrompt.trim()
+      ? `${localCopy.visualPrompt}. Style direction: ${visualStylePrompt.trim()}`
+      : localCopy.visualPrompt;
+
+    let imageUrl: string | null = null;
+    let imageError: string | null = null;
+    try {
+      const imgRes = await apiFetch('/api/visuals/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: finalVisualPrompt,
+          imageSize,
+          aspectRatio,
+        }),
+      });
+      const imgData = (await imgRes.json()) as { imageUrl?: string; error?: string };
+      if (imgRes.ok && imgData.imageUrl) {
+        imageUrl = imgData.imageUrl;
+      } else {
+        imageError =
+          imgData.error ||
+          'Cloud visual server offline — rendered on-device fallback preview card.';
+        imageUrl = createOfflineVisualCardDataUrl({
+          title: localCopy.headline,
+          subtitle: finalVisualPrompt,
+          badge: 'OFFLINE VISUAL CARD',
+          aspectRatio,
+        });
+      }
+    } catch {
+      imageError =
+        'Visual endpoint unreachable in offline mode — rendered on-device preview card.';
+      imageUrl = createOfflineVisualCardDataUrl({
+        title: localCopy.headline,
+        subtitle: finalVisualPrompt,
+        badge: 'OFFLINE VISUAL CARD',
+        aspectRatio,
+      });
+    }
+
+    const localBrainLabel = `Local: ${localCopy.modelLabel} (${localCopy.engineUsed})`;
+    const campaignDraft: CampaignBundle = {
+      id: `cmp-${Date.now().toString(36)}`,
+      prompt: prompt.trim(),
+      audience: audience.trim(),
+      tone: tone.trim(),
+      channel,
+      textModel: localBrainLabel,
+      connectorId: null,
+      subjectLines: localCopy.subjectLines,
+      selectedSubjectIndex: 0,
+      preheader: localCopy.preheader,
+      headline: localCopy.headline,
+      bodyCopy: localCopy.bodyCopy,
+      ctaLabel: localCopy.ctaLabel,
+      ctaUrl: 'https://example.com/launch',
+      visualPrompt: finalVisualPrompt,
+      imageUrl,
+      imageError,
+      imageSize,
+      aspectRatio,
+      createdAt: Date.now(),
+      crossCheck: runCrossCheckVerification({
+        claimsCount: 4,
+        sandboxFiles: [],
+        brainUsed: localBrainLabel,
+        costUsd: 0,
+      }),
+    };
+
+    const saveRes = await apiFetch('/api/campaigns/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(campaignDraft),
+    });
+    const savedPayload = saveRes.ok ? await saveRes.json() : null;
+    const savedCampaign = savedPayload?.campaign ?? campaignDraft;
+
+    onCampaignSaved(savedCampaign);
+    setActiveCampaignId(savedCampaign.id);
+    if (!isTwoColumn) setCompactTab('preview');
+    onToast(
+      `Local campaign generated via ${localCopy.engineUsed} (${localCopy.latencyMs}ms).`
+    );
+  }
+
   async function handleGenerateCampaign(e: React.FormEvent) {
     e.preventDefault();
     if (!prompt.trim() || isGenerating) return;
@@ -115,86 +235,7 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
 
     try {
       if (selectedBrain === 'local-engine') {
-        const localCopy = await generateLocalCampaignCopy({
-          prompt: prompt.trim(),
-          audience: audience.trim(),
-          tone: tone.trim(),
-          channel,
-        });
-
-        const finalVisualPrompt = visualStylePrompt.trim()
-          ? `${localCopy.visualPrompt}. Style direction: ${visualStylePrompt.trim()}`
-          : localCopy.visualPrompt;
-
-        let imageUrl: string | null = null;
-        let imageError: string | null = null;
-        try {
-          const imgRes = await apiFetch('/api/visuals/generate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              prompt: finalVisualPrompt,
-              imageSize,
-              aspectRatio,
-            }),
-          });
-          const imgData = await imgRes.json();
-          if (imgRes.ok && imgData.imageUrl) {
-            imageUrl = imgData.imageUrl;
-          } else {
-            imageError =
-              imgData.error ||
-              'Cloud visual service offline or unconfigured. Copy generated 100% locally.';
-          }
-        } catch {
-          imageError =
-            'Visual endpoint unreachable in offline mode. Copy generated 100% locally.';
-        }
-
-        const localBrainLabel = `Local: ${localCopy.modelLabel} (${localCopy.engineUsed})`;
-        const campaignDraft: CampaignBundle = {
-          id: `cmp-${Date.now().toString(36)}`,
-          prompt: prompt.trim(),
-          audience: audience.trim(),
-          tone: tone.trim(),
-          channel,
-          textModel: localBrainLabel,
-          connectorId: null,
-          subjectLines: localCopy.subjectLines,
-          selectedSubjectIndex: 0,
-          preheader: localCopy.preheader,
-          headline: localCopy.headline,
-          bodyCopy: localCopy.bodyCopy,
-          ctaLabel: localCopy.ctaLabel,
-          ctaUrl: 'https://example.com/launch',
-          visualPrompt: finalVisualPrompt,
-          imageUrl,
-          imageError,
-          imageSize,
-          aspectRatio,
-          createdAt: Date.now(),
-          crossCheck: runCrossCheckVerification({
-            claimsCount: 4,
-            sandboxFiles: [],
-            brainUsed: localBrainLabel,
-            costUsd: 0,
-          }),
-        };
-
-        const saveRes = await apiFetch('/api/campaigns/update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(campaignDraft),
-        });
-        const savedPayload = saveRes.ok ? await saveRes.json() : null;
-        const savedCampaign = savedPayload?.campaign ?? campaignDraft;
-
-        onCampaignSaved(savedCampaign);
-        setActiveCampaignId(savedCampaign.id);
-        if (!isTwoColumn) setCompactTab('preview');
-        onToast(
-          `Local campaign generated via ${localCopy.engineUsed} (${localCopy.latencyMs}ms).`
-        );
+        await runLocalCampaignGeneration();
         return;
       }
 
@@ -215,16 +256,53 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
           visualStylePrompt,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = (await res.json()) as {
+        campaign?: CampaignBundle;
+        error?: string;
+        offlineFallbackRecommended?: boolean;
+      };
+      if (!res.ok || !data.campaign) {
+        if ((res.status === 503 || data.offlineFallbackRecommended) && !isConnectorBrain) {
+          onToast('Cloud server offline — falling back to On-Device Local AI.');
+          await runLocalCampaignGeneration();
+          return;
+        }
         setError(data.error || 'Failed to generate campaign.');
         return;
       }
-      onCampaignSaved(data.campaign);
-      setActiveCampaignId(data.campaign.id);
+      const nextCampaign =
+        !data.campaign.imageUrl
+          ? {
+              ...data.campaign,
+              imageUrl: createOfflineVisualCardDataUrl({
+                title: data.campaign.headline,
+                subtitle: data.campaign.visualPrompt,
+                badge: 'OFFLINE VISUAL CARD',
+                aspectRatio: data.campaign.aspectRatio,
+              }),
+              imageError:
+                data.campaign.imageError ||
+                'Cloud image API offline — displaying on-device preview card.',
+            }
+          : data.campaign;
+
+      onCampaignSaved(nextCampaign);
+      setActiveCampaignId(nextCampaign.id);
       if (!isTwoColumn) setCompactTab('preview');
       onToast('Complete campaign bundle generated.');
     } catch (err) {
+      if (!isConnectorBrain) {
+        try {
+          onToast('Network unreachable — falling back to On-Device Local AI.');
+          await runLocalCampaignGeneration();
+          return;
+        } catch (localErr) {
+          setError(
+            localErr instanceof Error ? localErr.message : 'Local fallback generation failed.'
+          );
+          return;
+        }
+      }
       setError(
         err instanceof Error ? err.message : 'Network error while generating campaign.'
       );
@@ -249,13 +327,26 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
           campaignId: activeCampaign.id,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = (await res.json()) as {
+        imageUrl?: string;
+        error?: string;
+        offlineFallbackRecommended?: boolean;
+      };
+      if (!res.ok || !data.imageUrl) {
         onCampaignSaved({
           ...activeCampaign,
           imageSize: sizeToUse,
-          imageError: data.error || 'Visual generation failed.',
+          imageUrl: createOfflineVisualCardDataUrl({
+            title: activeCampaign.headline,
+            subtitle: activeCampaign.visualPrompt,
+            badge: 'OFFLINE VISUAL CARD',
+            aspectRatio: activeCampaign.aspectRatio,
+          }),
+          imageError:
+            data.error ||
+            'Cloud image service offline — displaying on-device fallback card.',
         });
+        onToast('Cloud visual offline — refreshed on-device fallback card.');
         return;
       }
       onCampaignSaved({
@@ -264,23 +355,50 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
         imageSize: sizeToUse,
         imageError: null,
       });
-      onToast(`Visual rendered at ${sizeToUse} via gemini-3-pro-image-preview.`);
+      onToast(`Visual rendered at ${sizeToUse} via gemini-3-pro-image.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Visual generation failed.');
+      onCampaignSaved({
+        ...activeCampaign,
+        imageSize: sizeToUse,
+        imageUrl: createOfflineVisualCardDataUrl({
+          title: activeCampaign.headline,
+          subtitle: activeCampaign.visualPrompt,
+          badge: 'OFFLINE VISUAL CARD',
+          aspectRatio: activeCampaign.aspectRatio,
+        }),
+        imageError:
+          err instanceof Error
+            ? `${err.message} — rendered offline preview card.`
+            : 'Visual generation failed offline.',
+      });
     } finally {
       setIsRegeneratingImage(false);
     }
   }
 
-  async function updateActiveField(patch: Partial<CampaignBundle>) {
+  function updateActiveField(patch: Partial<CampaignBundle>, immediate = false) {
     if (!activeCampaign) return;
     const updated = { ...activeCampaign, ...patch };
     onCampaignSaved(updated);
-    await apiFetch('/api/campaigns/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated),
-    });
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const persist = () => {
+      void apiFetch('/api/campaigns/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+    };
+    if (immediate) {
+      persist();
+    } else {
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        persist();
+      }, 450);
+    }
   }
 
   function buildMarkdownExport(c: CampaignBundle): string {
@@ -296,24 +414,36 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
       '',
       c.bodyCopy,
       '',
-      `**Call to Action:** [${c.ctaLabel}](${c.ctaUrl})`,
+      `**Call to Action:** [${c.ctaLabel}](${sanitizeHttpUrl(c.ctaUrl)})`,
       '',
       `> Visual Prompt (${c.imageSize} · ${c.aspectRatio}): ${c.visualPrompt}`,
     ].join('\n');
   }
 
   function buildHtmlExport(c: CampaignBundle): string {
-    const subject = c.subjectLines[c.selectedSubjectIndex] ?? c.subjectLines[0] ?? '';
+    const subject = escapeHtml(
+      c.subjectLines[c.selectedSubjectIndex] ?? c.subjectLines[0] ?? ''
+    );
+    const headlineSafe = escapeHtml(c.headline);
+    const preheaderSafe = escapeHtml(c.preheader);
+    const ctaLabelSafe = escapeHtml(c.ctaLabel);
+    const ctaUrlSafe = escapeHtml(sanitizeHttpUrl(c.ctaUrl));
     const paragraphs = c.bodyCopy
       .split(/\n{2,}/)
       .map(
         (p) =>
-          `<p style="margin:0 0 16px 0;line-height:1.6;color:#334155;">${p.replace(
-            /\n/g,
-            '<br/>'
-          )}</p>`
+          `<p style="margin:0 0 16px 0;line-height:1.6;color:#334155;">${escapeHtml(
+            p
+          ).replace(/\n/g, '<br/>')}</p>`
       )
       .join('\n');
+    const safeImageAttr =
+      c.imageUrl &&
+      (c.imageUrl.startsWith('data:image/') ||
+        c.imageUrl.startsWith('https://') ||
+        c.imageUrl.startsWith('http://'))
+        ? `<img src="${escapeHtml(c.imageUrl)}" alt="${headlineSafe}" style="width:100%;display:block;object-fit:cover;"/>`
+        : '';
     return `<!doctype html>
 <html>
 <head>
@@ -322,17 +452,13 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
 </head>
 <body style="margin:0;padding:32px 16px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
   <div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
-    ${
-      c.imageUrl
-        ? `<img src="${c.imageUrl}" alt="${c.headline}" style="width:100%;display:block;object-fit:cover;"/>`
-        : ''
-    }
+    ${safeImageAttr}
     <div style="padding:32px;">
-      <p style="margin:0 0 8px 0;font-size:12px;color:#64748b;">${c.preheader}</p>
-      <h1 style="margin:0 0 20px 0;font-size:26px;line-height:1.25;color:#0f172a;">${c.headline}</h1>
+      <p style="margin:0 0 8px 0;font-size:12px;color:#64748b;">${preheaderSafe}</p>
+      <h1 style="margin:0 0 20px 0;font-size:26px;line-height:1.25;color:#0f172a;">${headlineSafe}</h1>
       ${paragraphs}
       <div style="margin-top:24px;">
-        <a href="${c.ctaUrl}" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">${c.ctaLabel}</a>
+        <a href="${ctaUrlSafe}" style="display:inline-block;padding:12px 24px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">${ctaLabelSafe}</a>
       </div>
     </div>
   </div>
@@ -340,21 +466,22 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
 </html>`;
   }
 
-  function handleCopy(text: string, key: string) {
-    navigator.clipboard.writeText(text);
-    setCopiedId(key);
-    onToast('Copied to clipboard.');
-    setTimeout(() => setCopiedId(null), 1600);
+  async function handleCopy(text: string, key: string) {
+    const ok = await copyTextSafely(text);
+    if (ok) {
+      setCopiedId(key);
+      onToast('Copied to clipboard.');
+      window.setTimeout(() => setCopiedId(null), 1600);
+    } else {
+      onToast('Clipboard unavailable on this device.');
+    }
   }
 
-  function handleDownloadFile(filename: string, content: string, mime: string) {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
+  async function handleDownloadFile(filename: string, content: string, mime: string) {
+    const res = await downloadFileSafely({ filename, content, mimeType: mime });
+    if (res === 'downloaded') onToast(`Exported ${filename}.`);
+    else if (res === 'copied') onToast(`Copied ${filename} contents to clipboard.`);
+    else onToast('Unable to export file on this device.');
   }
 
   const cardPadding = isPhone ? 'p-3' : 'p-4';
@@ -491,7 +618,7 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
               Visual Output Resolution
             </span>
             <p className="text-[12px] text-[#64748B] font-mono">
-              Model: gemini-3-pro-image-preview
+              Model: gemini-3-pro-image
             </p>
           </div>
           <div className="grid grid-cols-3 gap-1 p-1 bg-[#090C10] rounded-xl">
@@ -738,7 +865,7 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
                 <button
                   type="button"
                   onClick={() =>
-                    updateActiveField({ selectedSubjectIndex: idx })
+                    updateActiveField({ selectedSubjectIndex: idx }, true)
                   }
                   className={`min-h-[36px] px-2.5 text-[11px] font-mono rounded whitespace-nowrap shrink-0 ${
                     active
@@ -798,12 +925,19 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
       >
         <div className="bg-[#090C10]">
           {activeCampaign.imageUrl ? (
-            <img
-              src={activeCampaign.imageUrl}
-              alt={activeCampaign.headline}
-              referrerPolicy="no-referrer"
-              className="w-full max-h-[380px] object-cover block"
-            />
+            <>
+              <img
+                src={activeCampaign.imageUrl}
+                alt={activeCampaign.headline}
+                referrerPolicy="no-referrer"
+                className="w-full max-h-[380px] object-cover block"
+              />
+              {activeCampaign.imageError && (
+                <div className="px-4 py-2 bg-[#D97706]/10 border-t border-[#D97706]/30 text-[12px] text-[#FCD34D]">
+                  {activeCampaign.imageError}
+                </div>
+              )}
+            </>
           ) : (
             <div className="p-8 text-center space-y-2 border-b border-[#232C3B]">
               <ImageIcon className="w-7 h-7 text-[#64748B] mx-auto" />
@@ -820,7 +954,7 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
 
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#11161F] border-y border-[#232C3B]">
             <div className="text-[12px] text-[#94A3B8] font-mono tabular-nums">
-              gemini-3-pro-image-preview · {activeCampaign.imageSize} ·{' '}
+              gemini-3-pro-image · {activeCampaign.imageSize} ·{' '}
               {activeCampaign.aspectRatio}
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -855,14 +989,23 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
                 {isRegeneratingImage ? 'Rendering...' : 'Regenerate Visual'}
               </button>
               {activeCampaign.imageUrl && (
-                <a
-                  href={activeCampaign.imageUrl}
-                  download={`campaign-visual-${activeCampaign.imageSize}.png`}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ext = activeCampaign.imageUrl?.startsWith('data:image/svg')
+                      ? 'svg'
+                      : 'png';
+                    const ok = downloadDataUrlSafely(
+                      activeCampaign.imageUrl!,
+                      `campaign-visual-${activeCampaign.imageSize}.${ext}`
+                    );
+                    if (!ok) onToast('Unable to download image on this device.');
+                  }}
                   className="min-h-[36px] flex items-center gap-1 px-2.5 rounded-lg bg-[#090C10] hover:bg-[#171E29] text-xs text-[#E2E8F0] whitespace-nowrap"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  PNG
-                </a>
+                  Save Visual
+                </button>
               )}
             </div>
           </div>

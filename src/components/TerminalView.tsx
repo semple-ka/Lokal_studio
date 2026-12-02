@@ -13,6 +13,7 @@ import {
 } from '../lib/studioLogic';
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { useLocalAi } from '../lib/LocalAiContext';
+import { checkWebGpuSupport } from '../lib/localAiEngine';
 import { apiFetch } from '../lib/standaloneWorkspace';
 
 interface TerminalLine {
@@ -76,6 +77,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     loadLocalModel,
     setEnginePreference,
     runLocalChat,
+    stopGeneration,
     setQuickSelectorOpen,
   } = useLocalAi();
   const [lines, setLines] = useState<TerminalLine[]>([
@@ -152,6 +154,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           '  /local load <modelId>         Load a local model through hybrid cascade',
           '  /local engine <pref>          Set cascade preference (auto|webgpu|wasm|localhost)',
           '  /local ask <prompt>           Run a live prompt against the active local engine',
+          '  /local stop                   Abort any in-progress local generation',
           '  /status                       Show active model, connector, RAM, and permission mode',
           '  /storage                      Show 890 MB Edition storage allocation breakdown',
           '  /model list                   List registered local & downloadable models',
@@ -189,9 +192,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       if (sub === 'probe') {
         pushLine('out', 'Probing WebGPU, WASM, and localhost daemons (Ollama, LM Studio, llama.cpp, vLLM)...');
-        const probed = await reprobeEngines();
+        const [probed, gpuNow] = await Promise.all([
+          reprobeEngines(),
+          checkWebGpuSupport(),
+        ]);
         const linesOut = [
-          `  WebGPU : ${webgpuAvailable ? 'ONLINE' : `OFFLINE (${webgpuReason || 'unsupported'})`}`,
+          `  WebGPU : ${gpuNow.supported ? 'ONLINE' : `OFFLINE (${gpuNow.reason || 'unsupported'})`}`,
           `  WASM   : ${wasmAvailable ? 'ONLINE (wllama v4 GGUF)' : 'OFFLINE'}`,
           ...probed.map(
             (s) =>
@@ -273,7 +279,13 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         return;
       }
 
-      pushLine('err', 'Usage: /local <status|probe|load <id>|engine <pref>|ask <prompt>>');
+      if (sub === 'stop') {
+        stopGeneration();
+        pushLine('out', 'Aborted active local generation.');
+        return;
+      }
+
+      pushLine('err', 'Usage: /local <status|probe|load <id>|engine <pref>|ask <prompt>|stop>');
       return;
     }
 
@@ -366,6 +378,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       if (sub === 'read') {
         const target = rest[0];
+        if (!target) {
+          pushLine('err', 'Usage: /file read <path>');
+          return;
+        }
         const found = sandboxFiles.find((f) => f.path === target);
         if (!found) {
           pushLine('err', `File not found: ${target}. Run /file list to inspect files.`);
@@ -410,6 +426,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           return;
         }
         const target = rest[0];
+        if (!target) {
+          pushLine('err', 'Usage: /file delete <path>');
+          return;
+        }
+        const exists = sandboxFiles.some((f) => f.path === target);
+        if (!exists) {
+          pushLine('err', `File not found: ${target}. Run /file list to inspect files.`);
+          return;
+        }
         await onDeleteSandboxFile(target);
         pushLine('out', `Deleted ${target} with automatic backup created.`);
         return;
@@ -430,9 +455,19 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         );
         return;
       }
-      if (sub === 'restore' && rest[0]) {
-        await onRestoreBackup(rest[0]);
-        pushLine('out', `Restored backup ${rest[0]}`);
+      if (sub === 'restore') {
+        const backupId = rest[0];
+        if (!backupId) {
+          pushLine('err', 'Usage: /backup restore <id>. Run /backup list to see IDs.');
+          return;
+        }
+        const exists = backups.some((b) => b.id === backupId);
+        if (!exists) {
+          pushLine('err', `Backup ID not found: ${backupId}. Run /backup list to see IDs.`);
+          return;
+        }
+        await onRestoreBackup(backupId);
+        pushLine('out', `Restored backup ${backupId}`);
         return;
       }
     }

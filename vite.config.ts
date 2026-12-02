@@ -26,9 +26,18 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Strip uploaded chat screenshot attachments so they do not bloat dist/ or Android APK assets
+          const unusedPromptMedia = path.resolve(distDir, 'assets/aistudio');
+          if (fs.existsSync(unusedPromptMedia)) {
+            fs.rmSync(unusedPromptMedia, {recursive: true, force: true});
+          }
         },
       },
     ],
+    build: {
+      target: 'es2022',
+      chunkSizeWarningLimit: 1200,
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

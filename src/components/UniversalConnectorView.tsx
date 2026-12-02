@@ -133,9 +133,13 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
           timeoutSec,
         }),
       });
-      const data = await res.json();
-      if (data.error) {
-        setFormError(data.error);
+      const data = (await res.json().catch(() => ({}))) as {
+        models?: string[];
+        modelsUrl?: string;
+        error?: string;
+      };
+      if (!res.ok || data.error) {
+        setFormError(data.error || `HTTP ${res.status} fetching /models`);
       } else if (Array.isArray(data.models) && data.models.length > 0) {
         setFetchedModels(data.models);
         onToast(`Fetched ${data.models.length} models from ${data.modelsUrl}`);
@@ -177,8 +181,22 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
           timeoutSec,
         }),
       });
-      const data = await res.json();
-      setTestResult(data);
+      const data = (await res.json().catch(() => ({}))) as {
+        status?: 'OK' | 'FAILED';
+        latencyMs?: number;
+        fullUrl?: string;
+        message?: string;
+        responsePreview?: string;
+        modelsFound?: string[];
+        error?: string;
+      };
+      setTestResult({
+        status: data.status ?? (res.ok ? 'OK' : 'FAILED'),
+        latencyMs: Number(data.latencyMs ?? 0),
+        fullUrl: data.fullUrl ?? normalization.fullEndpointUrl,
+        message: data.message ?? data.error ?? `HTTP ${res.status}`,
+        responsePreview: data.responsePreview ?? '',
+      });
       if (Array.isArray(data.modelsFound) && data.modelsFound.length > 0) {
         setFetchedModels(data.modelsFound);
       }
@@ -205,7 +223,8 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
       setFormError(normalization.error);
       return;
     }
-    if (!modelName.trim() || modelName.includes(' ')) {
+    const cleanModel = modelName.trim();
+    if (cleanModel.length < 3 || /\s/.test(cleanModel)) {
       setFormError('Model Name must be at least 3 characters with no spaces.');
       return;
     }
@@ -213,6 +232,10 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
       setFormError('API Key is required for hosted cloud providers.');
       return;
     }
+
+    const safeTemp = Math.min(2, Math.max(0, Number(temperature) || 0.7));
+    const safeMaxTokens = Math.min(16384, Math.max(64, Math.round(Number(maxTokens) || 800)));
+    const safeTimeout = Math.min(120, Math.max(5, Math.round(Number(timeoutSec) || 30)));
 
     setIsSaving(true);
     setFormError(null);
@@ -229,17 +252,20 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
           authHeaderType,
           apiKey:
             apiKey.trim() || (presetInfo.isLocal && !editingId ? 'unused' : undefined),
-          modelName: modelName.trim(),
+          modelName: cleanModel,
           availableModels: fetchedModels,
-          temperature,
-          maxTokens,
-          timeoutSec,
+          temperature: safeTemp,
+          maxTokens: safeMaxTokens,
+          timeoutSec: safeTimeout,
           supportsTools,
           supportsVision,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as {
+        connector?: ConnectorConfig;
+        error?: string;
+      };
+      if (!res.ok || !data.connector) {
         setFormError(data.error || 'Could not save connector.');
         return;
       }
@@ -636,13 +662,21 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        const res = await apiFetch(`/api/connectors/${c.id}/default`, {
-                          method: 'POST',
-                        });
-                        if (res.ok) {
-                          const data = await res.json();
-                          onSaved(data.connector);
-                          onToast(`${c.name} set as default connector.`);
+                        try {
+                          const res = await apiFetch(`/api/connectors/${c.id}/default`, {
+                            method: 'POST',
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { connector?: ConnectorConfig };
+                            if (data.connector) {
+                              onSaved(data.connector);
+                              onToast(`${c.name} set as default connector.`);
+                            }
+                          } else {
+                            onToast('Failed to update default connector.');
+                          }
+                        } catch {
+                          onToast('Network error updating default connector.');
                         }
                       }}
                       className="min-h-[40px] px-2 text-[#94A3B8] hover:text-[#F1F5F9] flex items-center gap-1"
@@ -661,11 +695,20 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      await apiFetch(`/api/connectors/${c.id}`, {
-                        method: 'DELETE',
-                      });
-                      onDeleted(c.id);
-                      onToast(`Deleted connector ${c.name}.`);
+                      try {
+                        const res = await apiFetch(`/api/connectors/${c.id}`, {
+                          method: 'DELETE',
+                        });
+                        if (!res.ok) {
+                          onToast('Unable to delete connector.');
+                          return;
+                        }
+                        if (editingId === c.id) resetForm();
+                        onDeleted(c.id);
+                        onToast(`Deleted connector ${c.name}.`);
+                      } catch {
+                        onToast('Network error deleting connector.');
+                      }
                     }}
                     className="min-w-[40px] min-h-[40px] flex items-center justify-center text-[#64748B] hover:text-[#DC2626]"
                     title="Delete connector"

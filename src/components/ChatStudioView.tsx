@@ -14,6 +14,7 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -34,12 +35,15 @@ import {
 } from '../lib/studioLogic';
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { useLocalAi } from '../lib/LocalAiContext';
-import { apiFetch } from '../lib/standaloneWorkspace';
+import { apiFetch, isStandaloneOfflineMode } from '../lib/standaloneWorkspace';
+import { copyTextSafely } from '../lib/browserUtils';
 
 interface ChatStudioViewProps {
   chats: ChatSession[];
   connectors: ConnectorConfig[];
   sandboxFiles: SandboxFile[];
+  draftPrompt?: string;
+  onClearDraftPrompt?: () => void;
   onSaveSession: (session: ChatSession) => void;
   onDeleteSession: (id: string) => void;
   onToast: (message: string) => void;
@@ -72,6 +76,8 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
   chats,
   connectors,
   sandboxFiles,
+  draftPrompt,
+  onClearDraftPrompt,
   onSaveSession,
   onDeleteSession,
   onToast,
@@ -89,6 +95,7 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
     kvOptimizationLabel,
     lastCompactedTurns,
     runLocalChat,
+    stopGeneration,
     getDisplayRamGb,
     setQuickSelectorOpen,
     switchComputeBackend,
@@ -97,6 +104,7 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
   const [activeChatId, setActiveChatId] = useState<string>(chats[0]?.id ?? '');
   const [searchQuery, setSearchQuery] = useState('');
   const [inputText, setInputText] = useState('');
+  const [systemDraft, setSystemDraft] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -110,8 +118,39 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
   const lastScrollTopRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const systemSaveTimerRef = useRef<number | null>(null);
 
   const activeChat = chats.find((c) => c.id === activeChatId) ?? chats[0];
+
+  useEffect(() => {
+    if (chats.length > 0 && !chats.some((c) => c.id === activeChatId)) {
+      setActiveChatId(chats[0].id);
+    }
+  }, [chats, activeChatId]);
+
+  useEffect(() => {
+    if (draftPrompt && draftPrompt.trim()) {
+      setInputText(draftPrompt);
+      onClearDraftPrompt?.();
+      textareaRef.current?.focus();
+    }
+  }, [draftPrompt, onClearDraftPrompt]);
+
+  useEffect(() => {
+    setSystemDraft(activeChat?.systemInstruction ?? '');
+    if (systemSaveTimerRef.current !== null) {
+      window.clearTimeout(systemSaveTimerRef.current);
+      systemSaveTimerRef.current = null;
+    }
+  }, [activeChat?.id, activeChat?.systemInstruction]);
+
+  useEffect(() => {
+    return () => {
+      if (systemSaveTimerRef.current !== null) {
+        window.clearTimeout(systemSaveTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -136,11 +175,33 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
 
   async function persistSession(updated: ChatSession) {
     onSaveSession(updated);
-    await apiFetch('/api/chat/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updated),
-    });
+    try {
+      await apiFetch('/api/chat/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+    } catch {
+      onToast('Saved locally; unable to sync session to server.');
+    }
+  }
+
+  function handleSystemInstructionChange(nextInstruction: string) {
+    if (!activeChat) return;
+    setSystemDraft(nextInstruction);
+    const updated = { ...activeChat, systemInstruction: nextInstruction };
+    onSaveSession(updated);
+    if (systemSaveTimerRef.current !== null) {
+      window.clearTimeout(systemSaveTimerRef.current);
+    }
+    systemSaveTimerRef.current = window.setTimeout(() => {
+      systemSaveTimerRef.current = null;
+      void apiFetch('/api/chat/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+    }, 450);
   }
 
   async function handleNewChat() {
@@ -150,7 +211,7 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
       title: 'New Chat',
       folder: 'General',
       isPinned: false,
-      aiMode: activeChat?.aiMode ?? 'Auto',
+      aiMode: activeChat?.aiMode ?? (isStandaloneOfflineMode() ? 'Local' : 'Auto'),
       geminiModel: activeChat?.geminiModel ?? 'gemini-4-hydrogen',
       connectorId: null,
       systemInstruction: ROLE_PRESETS[0].instruction,
@@ -168,6 +229,81 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
     setError(null);
   }
 
+  async function executeLocalTurn(outgoing: string, targetChat: ChatSession) {
+    const userMsg: ChatMessage = {
+      id: `msg-${Date.now()}-u`,
+      role: 'user',
+      content: outgoing,
+      createdAt: Date.now(),
+    };
+
+    const queryTerms = outgoing
+      .toLowerCase()
+      .split(/\W+/)
+      .filter((w) => w.length > 3);
+    const matchedChunks: string[] = [];
+    for (const att of targetChat.attachments) {
+      for (const chunk of att.chunks) {
+        const lowerChunk = chunk.toLowerCase();
+        const hits = queryTerms.filter((t) => lowerChunk.includes(t)).length;
+        if (hits > 0 || targetChat.attachments.length === 1) {
+          matchedChunks.push(`[${att.fileName}]: ${chunk}`);
+        }
+      }
+    }
+    const ragContext = matchedChunks.slice(0, 4).join('\n\n');
+    const systemContent = ragContext
+      ? `${systemDraft || targetChat.systemInstruction}\n\nAttached Context:\n${ragContext}`
+      : systemDraft || targetChat.systemInstruction;
+
+    const historyMsgs = targetChat.messages
+      .filter((m): m is ChatMessage & { role: 'user' | 'assistant' } =>
+        m.role === 'user' || m.role === 'assistant'
+      )
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    const result = await runLocalChat({
+      messages: [
+        { role: 'system', content: systemContent },
+        ...historyMsgs,
+        { role: 'user', content: outgoing },
+      ],
+      onToken: (acc) => setStreamingText(acc),
+    });
+
+    const brainLabel = `${result.engineUsed} · ${result.modelLabel}`;
+    const assistantMsg: ChatMessage = {
+      id: `msg-${Date.now()}-a`,
+      role: 'assistant',
+      content: result.replyText || '(empty local response)',
+      modelUsed: brainLabel,
+      connectorId: null,
+      tokensUsed: result.tokensUsed,
+      costEstimate: 0,
+      crossCheck: runCrossCheckVerification({
+        claimsCount: 3,
+        sandboxFiles,
+        brainUsed: brainLabel,
+        costUsd: 0,
+      }),
+      createdAt: Date.now(),
+    };
+
+    const nextTitle =
+      targetChat.title === 'New Chat' || targetChat.title === 'Studio Assistant Session'
+        ? outgoing.split(/\s+/).slice(0, 5).join(' ')
+        : targetChat.title;
+
+    await persistSession({
+      ...targetChat,
+      systemInstruction: systemDraft || targetChat.systemInstruction,
+      title: nextTitle,
+      messages: [...targetChat.messages, userMsg, assistantMsg],
+      updatedAt: Date.now(),
+    });
+    setStreamingText('');
+  }
+
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
     if (!activeChat || !inputText.trim() || isSending) return;
@@ -177,83 +313,16 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
     const outgoing = inputText.trim();
     setInputText('');
 
+    const standaloneOffline = isStandaloneOfflineMode();
     const useLocalRuntime =
       activeChat.aiMode === 'Local' ||
-      (activeChat.aiMode === 'Auto' && !activeChat.connectorId && activeEngine !== 'None');
+      (activeChat.aiMode === 'Auto' &&
+        !activeChat.connectorId &&
+        (activeEngine !== 'None' || standaloneOffline));
 
     if (useLocalRuntime) {
       try {
-        const userMsg: ChatMessage = {
-          id: `msg-${Date.now()}-u`,
-          role: 'user',
-          content: outgoing,
-          createdAt: Date.now(),
-        };
-
-        const queryTerms = outgoing
-          .toLowerCase()
-          .split(/\W+/)
-          .filter((w) => w.length > 3);
-        const matchedChunks: string[] = [];
-        for (const att of activeChat.attachments) {
-          for (const chunk of att.chunks) {
-            const lowerChunk = chunk.toLowerCase();
-            const hits = queryTerms.filter((t) => lowerChunk.includes(t)).length;
-            if (hits > 0 || activeChat.attachments.length === 1) {
-              matchedChunks.push(`[${att.fileName}]: ${chunk}`);
-            }
-          }
-        }
-        const ragContext = matchedChunks.slice(0, 4).join('\n\n');
-        const systemContent = ragContext
-          ? `${activeChat.systemInstruction}\n\nAttached Context:\n${ragContext}`
-          : activeChat.systemInstruction;
-
-        const historyMsgs = activeChat.messages
-          .filter((m): m is ChatMessage & { role: 'user' | 'assistant' } =>
-            m.role === 'user' || m.role === 'assistant'
-          )
-          .map((m) => ({ role: m.role, content: m.content }));
-
-        const result = await runLocalChat({
-          messages: [
-            { role: 'system', content: systemContent },
-            ...historyMsgs,
-            { role: 'user', content: outgoing },
-          ],
-          onToken: (acc) => setStreamingText(acc),
-        });
-
-        const brainLabel = `${result.engineUsed} · ${result.modelLabel}`;
-        const assistantMsg: ChatMessage = {
-          id: `msg-${Date.now()}-a`,
-          role: 'assistant',
-          content: result.replyText || '(empty local response)',
-          modelUsed: brainLabel,
-          connectorId: null,
-          tokensUsed: result.tokensUsed,
-          costEstimate: 0,
-          crossCheck: runCrossCheckVerification({
-            claimsCount: 3,
-            sandboxFiles,
-            brainUsed: brainLabel,
-            costUsd: 0,
-          }),
-          createdAt: Date.now(),
-        };
-
-        const nextTitle =
-          activeChat.title === 'New Chat' || activeChat.title === 'Studio Assistant Session'
-            ? outgoing.split(/\s+/).slice(0, 5).join(' ')
-            : activeChat.title;
-
-        await persistSession({
-          ...activeChat,
-          title: nextTitle,
-          messages: [...activeChat.messages, userMsg, assistantMsg],
-          updatedAt: Date.now(),
-        });
-        setStreamingText('');
+        await executeLocalTurn(outgoing, activeChat);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Local inference failed.');
         setInputText(outgoing);
@@ -272,14 +341,39 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
           message: outgoing,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        session?: ChatSession;
+        error?: string;
+        offlineFallbackRecommended?: boolean;
+      };
       if (!res.ok) {
+        if (
+          activeChat.aiMode === 'Auto' &&
+          (res.status === 503 || data.offlineFallbackRecommended)
+        ) {
+          onToast('Cloud server unavailable — auto-booting On-Device Local AI.');
+          await executeLocalTurn(outgoing, activeChat);
+          return;
+        }
         setError(data.error || 'Chat request failed.');
         setInputText(outgoing);
         return;
       }
-      onSaveSession(data.session);
+      if (data.session) {
+        onSaveSession(data.session);
+      }
     } catch (err) {
+      if (activeChat.aiMode === 'Auto') {
+        try {
+          onToast('Network offline — routing automatically to On-Device Local AI.');
+          await executeLocalTurn(outgoing, activeChat);
+          return;
+        } catch (localErr) {
+          setError(localErr instanceof Error ? localErr.message : 'Local fallback failed.');
+          setInputText(outgoing);
+          return;
+        }
+      }
       setError(err instanceof Error ? err.message : 'Network error sending message.');
       setInputText(outgoing);
     } finally {
@@ -292,26 +386,32 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
     if (!file || !activeChat) return;
     if (file.size > 20 * 1024 * 1024) {
       setError(`File ${file.name} exceeds the 20 MB local upload limit.`);
+      e.target.value = '';
       return;
     }
-    const text = await file.text();
-    const chunks: string[] = [];
-    const chunkSize = 2500;
-    for (let i = 0; i < text.length; i += chunkSize) {
-      chunks.push(text.slice(i, i + chunkSize));
+    try {
+      const text = await file.text();
+      const chunks: string[] = [];
+      const chunkSize = 2500;
+      for (let i = 0; i < text.length; i += chunkSize) {
+        chunks.push(text.slice(i, i + chunkSize));
+      }
+      const attachment: ChatAttachment = {
+        id: `att-${Date.now()}`,
+        fileName: file.name,
+        sizeBytes: file.size,
+        chunks: chunks.slice(0, 12),
+      };
+      await persistSession({
+        ...activeChat,
+        attachments: [...activeChat.attachments, attachment],
+      });
+      onToast(`Indexed ${file.name} into ${attachment.chunks.length} local RAG chunks.`);
+    } catch {
+      setError(`Unable to read attached file ${file.name}.`);
+    } finally {
+      e.target.value = '';
     }
-    const attachment: ChatAttachment = {
-      id: `att-${Date.now()}`,
-      fileName: file.name,
-      sizeBytes: file.size,
-      chunks: chunks.slice(0, 12),
-    };
-    await persistSession({
-      ...activeChat,
-      attachments: [...activeChat.attachments, attachment],
-    });
-    onToast(`Indexed ${file.name} into ${attachment.chunks.length} local RAG chunks.`);
-    e.target.value = '';
   }
 
   function handleThreadScroll() {
@@ -649,12 +749,13 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
                     <button
                       key={preset.label}
                       type="button"
-                      onClick={() =>
-                        persistSession({
+                      onClick={() => {
+                        setSystemDraft(preset.instruction);
+                        void persistSession({
                           ...activeChat,
                           systemInstruction: preset.instruction,
-                        })
-                      }
+                        });
+                      }}
                       className="px-2 py-1 rounded-md border border-[#232C3B] bg-[#11161F] hover:border-[#2563EB] text-[11px] text-[#CBD5E1]"
                     >
                       {preset.label}
@@ -663,13 +764,18 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
                 </div>
               </div>
               <textarea
-                value={activeChat.systemInstruction}
-                onChange={(e) =>
-                  persistSession({
-                    ...activeChat,
-                    systemInstruction: e.target.value,
-                  })
-                }
+                value={systemDraft}
+                onChange={(e) => handleSystemInstructionChange(e.target.value)}
+                onBlur={() => {
+                  if (systemSaveTimerRef.current !== null) {
+                    window.clearTimeout(systemSaveTimerRef.current);
+                    systemSaveTimerRef.current = null;
+                    void persistSession({
+                      ...activeChat,
+                      systemInstruction: systemDraft,
+                    });
+                  }
+                }}
                 rows={2}
                 className="w-full rounded-lg bg-[#11161F] border border-[#232C3B] px-2.5 py-1.5 text-[13px] text-[#F1F5F9] focus:outline-none focus:border-[#2563EB]"
               />
@@ -768,10 +874,14 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
                             </div>
                             <button
                               type="button"
-                              onClick={() => {
-                                navigator.clipboard.writeText(msg.content);
-                                setCopiedMsgId(msg.id);
-                                setTimeout(() => setCopiedMsgId(null), 1500);
+                              onClick={async () => {
+                                const ok = await copyTextSafely(msg.content);
+                                if (ok) {
+                                  setCopiedMsgId(msg.id);
+                                  window.setTimeout(() => setCopiedMsgId(null), 1500);
+                                } else {
+                                  onToast('Clipboard unavailable on this device.');
+                                }
                               }}
                               className="inline-flex items-center gap-1 text-[#94A3B8] hover:text-[#F1F5F9]"
                             >
@@ -896,14 +1006,26 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
                   } rounded-2xl bg-[#11161F] border border-[#232C3B] p-3 text-[15px] leading-snug text-[#F1F5F9] placeholder-[#64748B] focus:outline-none focus:border-[#2563EB] resize-none overflow-y-auto`}
                 />
 
-                <button
-                  type="submit"
-                  disabled={isSending || !inputText.trim()}
-                  aria-label="Send message"
-                  className="w-12 h-12 rounded-2xl bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-50 text-white flex items-center justify-center shrink-0"
-                >
-                  <Send className="w-5 h-5" />
-                </button>
+                {isSending || runtimeStatus === 'inferring' ? (
+                  <button
+                    type="button"
+                    onClick={() => stopGeneration()}
+                    aria-label="Stop generation"
+                    title="Stop generation"
+                    className="w-12 h-12 rounded-2xl bg-[#DC2626] hover:bg-[#EF4444] text-white flex items-center justify-center shrink-0"
+                  >
+                    <Square className="w-4 h-4 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!inputText.trim()}
+                    aria-label="Send message"
+                    className="w-12 h-12 rounded-2xl bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-50 text-white flex items-center justify-center shrink-0"
+                  >
+                    <Send className="w-5 h-5" />
+                  </button>
+                )}
               </div>
 
               {activeChat.thinkingMode === 'Auto' && liveScore && (

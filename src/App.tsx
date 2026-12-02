@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { MotionConfig, motion } from 'motion/react';
 import {
   BookOpen,
@@ -31,17 +31,40 @@ import type {
 } from './types/studio';
 import { useBreakpoint } from './lib/useBreakpoint';
 import { LocalAiProvider, useLocalAi } from './lib/LocalAiContext';
-import { apiFetch } from './lib/standaloneWorkspace';
+import { apiFetch, isStandaloneOfflineMode } from './lib/standaloneWorkspace';
+import { copyTextSafely } from './lib/browserUtils';
 import { QuickModelSelectorModal } from './components/QuickModelSelectorModal';
-import { CampaignStudioView } from './components/CampaignStudioView';
-import { VisualStudioView } from './components/VisualStudioView';
-import { ChatStudioView } from './components/ChatStudioView';
-import { UniversalConnectorView } from './components/UniversalConnectorView';
-import { ModelHubView } from './components/ModelHubView';
-import { TerminalView } from './components/TerminalView';
-import { AgentDeviceView } from './components/AgentDeviceView';
-import { PromptLibraryView } from './components/PromptLibraryView';
-import { SettingsView } from './components/SettingsView';
+import { ErrorBoundary } from './components/ErrorBoundary';
+
+const CampaignStudioView = lazy(() =>
+  import('./components/CampaignStudioView').then((m) => ({ default: m.CampaignStudioView }))
+);
+const VisualStudioView = lazy(() =>
+  import('./components/VisualStudioView').then((m) => ({ default: m.VisualStudioView }))
+);
+const ChatStudioView = lazy(() =>
+  import('./components/ChatStudioView').then((m) => ({ default: m.ChatStudioView }))
+);
+const UniversalConnectorView = lazy(() =>
+  import('./components/UniversalConnectorView').then((m) => ({
+    default: m.UniversalConnectorView,
+  }))
+);
+const ModelHubView = lazy(() =>
+  import('./components/ModelHubView').then((m) => ({ default: m.ModelHubView }))
+);
+const TerminalView = lazy(() =>
+  import('./components/TerminalView').then((m) => ({ default: m.TerminalView }))
+);
+const AgentDeviceView = lazy(() =>
+  import('./components/AgentDeviceView').then((m) => ({ default: m.AgentDeviceView }))
+);
+const PromptLibraryView = lazy(() =>
+  import('./components/PromptLibraryView').then((m) => ({ default: m.PromptLibraryView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
 
 const NAV_ITEMS: Array<{
   id: WorkspaceView;
@@ -65,6 +88,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   async function loadWorkspace() {
     setLoading(true);
@@ -84,25 +108,40 @@ export default function App() {
   }
 
   useEffect(() => {
-    loadWorkspace();
+    void loadWorkspace();
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   function showToast(msg: string) {
     setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage((curr) => (curr === msg ? null : curr));
-    }, 3200);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3400);
   }
 
   async function handleUpdateSettings(patch: Partial<WorkspaceSettings>) {
-    const res = await apiFetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setWorkspace((prev) => (prev ? { ...prev, settings: data.settings } : prev));
+    try {
+      const res = await apiFetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as { settings?: WorkspaceSettings; error?: string };
+      if (!res.ok || !data.settings) {
+        showToast(data.error || 'Failed to persist settings.');
+        return;
+      }
+      setWorkspace((prev) => (prev ? { ...prev, settings: data.settings! } : prev));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Network error updating settings.');
     }
   }
 
@@ -125,7 +164,7 @@ export default function App() {
           <p className="text-xs text-[#94A3B8]">{loadError}</p>
           <button
             type="button"
-            onClick={loadWorkspace}
+            onClick={() => void loadWorkspace()}
             className="w-full min-h-[44px] px-4 py-2 rounded-lg bg-[#2563EB] text-sm font-medium text-white"
           >
             Retry Connection
@@ -136,25 +175,27 @@ export default function App() {
   }
 
   return (
-    <LocalAiProvider
-      models={workspace.models}
-      settings={workspace.settings}
-      connectors={workspace.connectors}
-      onModelsUpdated={(models) =>
-        setWorkspace((prev) => (prev ? { ...prev, models } : prev))
-      }
-      onUpdateSettings={handleUpdateSettings}
-      onToast={showToast}
-    >
-      <WorkspaceShell
-        workspace={workspace}
-        setWorkspace={setWorkspace}
-        loadWorkspace={loadWorkspace}
-        handleUpdateSettings={handleUpdateSettings}
-        toastMessage={toastMessage}
-        showToast={showToast}
-      />
-    </LocalAiProvider>
+    <ErrorBoundary panelName="Lokal Studio">
+      <LocalAiProvider
+        models={workspace.models}
+        settings={workspace.settings}
+        connectors={workspace.connectors}
+        onModelsUpdated={(models) =>
+          setWorkspace((prev) => (prev ? { ...prev, models } : prev))
+        }
+        onUpdateSettings={handleUpdateSettings}
+        onToast={showToast}
+      >
+        <WorkspaceShell
+          workspace={workspace}
+          setWorkspace={setWorkspace}
+          loadWorkspace={loadWorkspace}
+          handleUpdateSettings={handleUpdateSettings}
+          toastMessage={toastMessage}
+          showToast={showToast}
+        />
+      </LocalAiProvider>
+    </ErrorBoundary>
   );
 }
 
@@ -193,60 +234,115 @@ function WorkspaceShell({
   const [railExpanded, setRailExpanded] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [campaignDraftPrompt, setCampaignDraftPrompt] = useState('');
+  const [chatDraftPrompt, setChatDraftPrompt] = useState('');
 
   useEffect(() => {
     if (!isMedium) setRailExpanded(false);
     if (!isPhone) setMobileDrawerOpen(false);
   }, [isPhone, isMedium]);
 
+  // Android hardware back button & Escape key handling
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (quickSelectorOpen) setQuickSelectorOpen(false);
+        else if (mobileDrawerOpen) setMobileDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    let handlePromise: Promise<{ remove: () => Promise<void> }> | undefined;
+    const capApp = window.Capacitor?.Plugins?.App;
+    if (capApp?.addListener) {
+      handlePromise = capApp.addListener('backButton', () => {
+        if (quickSelectorOpen) {
+          setQuickSelectorOpen(false);
+        } else if (mobileDrawerOpen) {
+          setMobileDrawerOpen(false);
+        } else if (activeView !== 'campaign') {
+          setActiveView('campaign');
+        } else {
+          void capApp.exitApp?.();
+        }
+      });
+    }
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      void handlePromise?.then((h) => h.remove());
+    };
+  }, [activeView, mobileDrawerOpen, quickSelectorOpen, setQuickSelectorOpen]);
+
   async function handleSaveSandboxFile(
     filePath: string,
     content: string,
     taskId?: string
   ) {
-    const res = await apiFetch('/api/sandbox/file', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filePath, content, taskId }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || 'Failed to save sandbox file.');
-      return;
+    try {
+      const res = await apiFetch('/api/sandbox/file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath, content, taskId }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        showToast(data.error || 'Failed to save sandbox file.');
+        return;
+      }
+      await loadWorkspace();
+      showToast(`Saved ${filePath}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save file.');
     }
-    await loadWorkspace();
-    showToast(`Saved ${filePath}`);
   }
 
   async function handleDeleteSandboxFile(filePath: string) {
-    const res = await apiFetch('/api/sandbox/file', {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filePath }),
-    });
-    if (res.ok) {
-      await loadWorkspace();
-      showToast(`Deleted ${filePath} (backup created).`);
+    try {
+      const res = await apiFetch('/api/sandbox/file', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath }),
+      });
+      if (res.ok) {
+        await loadWorkspace();
+        showToast(`Deleted ${filePath} (backup created).`);
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(data.error || 'Failed to delete file.');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete file.');
     }
   }
 
   async function handleRestoreBackup(backupId: string) {
-    const res = await apiFetch('/api/sandbox/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ backupId }),
-    });
-    if (res.ok) {
-      await loadWorkspace();
-      showToast('Restored file from backup.');
+    try {
+      const res = await apiFetch('/api/sandbox/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backupId }),
+      });
+      if (res.ok) {
+        await loadWorkspace();
+        showToast('Restored file from backup.');
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(data.error || 'Backup restore failed.');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Backup restore failed.');
     }
   }
 
   async function handleEmergencyStop() {
-    const res = await apiFetch('/api/agent/emergency-stop', { method: 'POST' });
-    if (res.ok) {
-      await loadWorkspace();
-      showToast('Emergency Stop engaged: all active agent tasks halted.');
+    try {
+      const res = await apiFetch('/api/agent/emergency-stop', { method: 'POST' });
+      if (res.ok) {
+        await loadWorkspace();
+        showToast('Emergency Stop engaged: all active agent tasks halted.');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Emergency stop error.');
     }
   }
 
@@ -296,16 +392,16 @@ function WorkspaceShell({
         ? 'flex-1 min-h-0 overflow-y-auto p-4'
         : 'flex-1 min-h-0 overflow-y-auto p-6';
 
-  const statusDotColor =
-    runtimeStatus === 'loading'
-      ? 'bg-[#2563EB] animate-pulse'
-      : runtimeStatus === 'error'
-        ? 'bg-[#D97706]'
-        : badge.modeLabel === 'Local'
-          ? activeEngine === 'None'
-            ? 'bg-[#94A3B8]'
-            : 'bg-[#16A34A]'
-          : 'bg-[#60A5FA]';
+  const statusIndicatorColor =
+    runtimeStatus === 'error'
+      ? 'bg-[#D97706]'
+      : badge.modeLabel === 'Local'
+        ? activeEngine === 'None'
+          ? 'bg-[#64748B]'
+          : 'bg-[#16A34A]'
+        : 'bg-[#60A5FA]';
+
+  const standaloneMode = isStandaloneOfflineMode();
 
   return (
     <MotionConfig reducedMotion="user">
@@ -376,7 +472,7 @@ function WorkspaceShell({
                     Local: {activeModel?.name ?? 'Qwen 3 0.5B'} ({activeEngine === 'None' ? 'Standby' : activeEngine})
                   </div>
                   <div className="truncate">
-                    External: {defaultConnector?.name ?? 'Gemini Built-in'}
+                    External: {defaultConnector?.name ?? (standaloneMode ? 'Offline Standalone' : 'Gemini Built-in')}
                   </div>
                   <div className="tabular-nums">
                     Tier: {workspace.settings.deviceTier} · {workspace.settings.freeRamGb} GB
@@ -393,7 +489,7 @@ function WorkspaceShell({
               if (isMedium && railExpanded) setRailExpanded(false);
             }}
           >
-            {/* Compact Top Header: 48px on phone, 56px on tablet, 60px on laptop+ */}
+            {/* Compact Top Header */}
             <header
               className={`${headerHeightClass} px-2.5 min-[600px]:px-4 min-[1024px]:px-6 border-b border-[#232C3B] bg-[#11161F]/85 backdrop-blur-sm flex items-center justify-between gap-2 shrink-0`}
             >
@@ -402,7 +498,7 @@ function WorkspaceShell({
                   <button
                     type="button"
                     onClick={() => setMobileDrawerOpen(true)}
-                    className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[#232C3B] text-[#CBD5E1] shrink-0"
+                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-[#232C3B] text-[#CBD5E1] shrink-0"
                     aria-label="Open navigation"
                   >
                     <Menu className="w-5 h-5" />
@@ -421,15 +517,19 @@ function WorkspaceShell({
                 </h1>
               </div>
 
-              {/* Interactive Global Top Status Badge (One tap opens model & engine selector) */}
+              {/* Global Model & Engine Selector Trigger */}
               <div className="flex items-center gap-2 min-w-0 shrink-0">
                 <button
                   type="button"
                   onClick={() => setQuickSelectorOpen(true)}
                   title="Tap to switch Local/Cloud model, engine cascade, or quantizations"
-                  className="min-h-[34px] min-[600px]:min-h-[36px] max-w-[190px] min-[600px]:max-w-[380px] px-2.5 min-[600px]:px-3 rounded-lg bg-[#090C10] border border-[#232C3B] hover:border-[#2563EB] flex items-center gap-1.5 text-[11px] min-[600px]:text-xs font-mono tabular-nums text-[#E2E8F0] whitespace-nowrap transition-colors"
+                  className="min-h-[36px] max-w-[185px] min-[600px]:max-w-[380px] px-2.5 min-[600px]:px-3 rounded-lg bg-[#090C10] border border-[#232C3B] hover:border-[#2563EB] flex items-center gap-1.5 text-[11px] min-[600px]:text-xs font-mono tabular-nums text-[#E2E8F0] whitespace-nowrap transition-colors"
                 >
-                  <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
+                  {runtimeStatus === 'loading' || runtimeStatus === 'inferring' ? (
+                    <RefreshCw className="w-3 h-3 animate-spin text-[#60A5FA] shrink-0" />
+                  ) : (
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusIndicatorColor}`} />
+                  )}
                   <span
                     className={`font-semibold shrink-0 ${
                       badge.modeLabel === 'Local' ? 'text-[#86EFAC]' : 'text-[#60A5FA]'
@@ -451,11 +551,11 @@ function WorkspaceShell({
                   </span>
                 </button>
 
-                {/* 1-Tap Compute Backend Switcher (Auto / GPU WebGPU / CPU WASM) */}
+                {/* 1-Tap Compute Backend Switcher (Desktop/Tablet Header) */}
                 <div
                   role="group"
                   aria-label="Compute backend switcher"
-                  className="hidden min-[680px]:inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[#090C10] border border-[#232C3B] shrink-0"
+                  className="hidden min-[640px]:inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[#090C10] border border-[#232C3B] shrink-0"
                 >
                   {(
                     [
@@ -494,7 +594,7 @@ function WorkspaceShell({
                   onClick={() =>
                     setActiveView(activeView === 'campaign' ? 'chat' : 'campaign')
                   }
-                  className="min-h-[34px] min-[600px]:min-h-[38px] px-2.5 min-[600px]:px-4 rounded-lg bg-[#2563EB] hover:bg-[#3B82F6] text-[12px] min-[600px]:text-[13px] font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
+                  className="min-h-[36px] min-[600px]:min-h-[38px] px-2.5 min-[600px]:px-4 rounded-lg bg-[#2563EB] hover:bg-[#3B82F6] text-[12px] min-[600px]:text-[13px] font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
                 >
                   {activeView === 'campaign'
                     ? isPhone
@@ -518,220 +618,236 @@ function WorkspaceShell({
                   isFullHeightFlexView ? 'flex-1 min-h-0 flex flex-col' : ''
                 }`}
               >
-                {activeView === 'campaign' && (
-                  <CampaignStudioView
-                    campaigns={workspace.campaigns}
-                    connectors={workspace.connectors}
-                    initialPrompt={campaignDraftPrompt}
-                    onCampaignSaved={(campaign: CampaignBundle) =>
-                      setWorkspace((prev) => {
-                        if (!prev) return prev;
-                        const exists = prev.campaigns.some((c) => c.id === campaign.id);
-                        return {
-                          ...prev,
-                          campaigns: exists
-                            ? prev.campaigns.map((c) =>
-                                c.id === campaign.id ? campaign : c
-                              )
-                            : [campaign, ...prev.campaigns],
-                        };
-                      })
+                <ErrorBoundary panelName={activeNav.label}>
+                  <Suspense
+                    fallback={
+                      <div className="flex items-center justify-center py-12 text-xs font-mono text-[#94A3B8] gap-2">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
+                        Loading {activeNav.label}...
+                      </div>
                     }
-                    onCampaignDeleted={(id: string) =>
-                      setWorkspace((prev) =>
-                        prev
-                          ? {
+                  >
+                    {activeView === 'campaign' && (
+                      <CampaignStudioView
+                        campaigns={workspace.campaigns}
+                        connectors={workspace.connectors}
+                        initialPrompt={campaignDraftPrompt}
+                        onCampaignSaved={(campaign: CampaignBundle) =>
+                          setWorkspace((prev) => {
+                            if (!prev) return prev;
+                            const exists = prev.campaigns.some((c) => c.id === campaign.id);
+                            return {
                               ...prev,
-                              campaigns: prev.campaigns.filter((c) => c.id !== id),
-                            }
-                          : prev
-                      )
-                    }
-                    onSaveToSandbox={handleSaveSandboxFile}
-                    onToast={showToast}
-                  />
-                )}
+                              campaigns: exists
+                                ? prev.campaigns.map((c) =>
+                                    c.id === campaign.id ? campaign : c
+                                  )
+                                : [campaign, ...prev.campaigns],
+                            };
+                          })
+                        }
+                        onCampaignDeleted={(id: string) =>
+                          setWorkspace((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  campaigns: prev.campaigns.filter((c) => c.id !== id),
+                                }
+                              : prev
+                          )
+                        }
+                        onSaveToSandbox={handleSaveSandboxFile}
+                        onToast={showToast}
+                      />
+                    )}
 
-                {activeView === 'visual' && (
-                  <VisualStudioView
-                    onSendPromptToCampaign={(p) => {
-                      setCampaignDraftPrompt(p);
-                      setActiveView('campaign');
-                    }}
-                    onToast={showToast}
-                  />
-                )}
+                    {activeView === 'visual' && (
+                      <VisualStudioView
+                        onSendPromptToCampaign={(p) => {
+                          setCampaignDraftPrompt(p);
+                          setActiveView('campaign');
+                        }}
+                        onToast={showToast}
+                      />
+                    )}
 
-                {activeView === 'chat' && (
-                  <ChatStudioView
-                    chats={workspace.chats}
-                    connectors={workspace.connectors}
-                    sandboxFiles={workspace.sandboxFiles}
-                    onSaveSession={(session: ChatSession) =>
-                      setWorkspace((prev) => {
-                        if (!prev) return prev;
-                        const exists = prev.chats.some((c) => c.id === session.id);
-                        return {
-                          ...prev,
-                          chats: exists
-                            ? prev.chats.map((c) => (c.id === session.id ? session : c))
-                            : [session, ...prev.chats],
-                        };
-                      })
-                    }
-                    onDeleteSession={(id: string) =>
-                      setWorkspace((prev) => {
-                        if (!prev) return prev;
-                        const next = prev.chats.filter((c) => c.id !== id);
-                        return { ...prev, chats: next.length ? next : prev.chats };
-                      })
-                    }
-                    onToast={showToast}
-                  />
-                )}
-
-                {activeView === 'connector' && (
-                  <UniversalConnectorView
-                    connectors={workspace.connectors}
-                    onSaved={(conn: ConnectorConfig) =>
-                      setWorkspace((prev) => {
-                        if (!prev) return prev;
-                        const exists = prev.connectors.some((c) => c.id === conn.id);
-                        const mapped = prev.connectors.map((c) =>
-                          conn.isDefault && c.id !== conn.id
-                            ? { ...c, isDefault: false }
-                            : c
-                        );
-                        return {
-                          ...prev,
-                          connectors: exists
-                            ? mapped.map((c) => (c.id === conn.id ? conn : c))
-                            : [conn, ...mapped],
-                        };
-                      })
-                    }
-                    onDeleted={(id: string) =>
-                      setWorkspace((prev) =>
-                        prev
-                          ? {
+                    {activeView === 'chat' && (
+                      <ChatStudioView
+                        chats={workspace.chats}
+                        connectors={workspace.connectors}
+                        sandboxFiles={workspace.sandboxFiles}
+                        draftPrompt={chatDraftPrompt}
+                        onClearDraftPrompt={() => setChatDraftPrompt('')}
+                        onSaveSession={(session: ChatSession) =>
+                          setWorkspace((prev) => {
+                            if (!prev) return prev;
+                            const exists = prev.chats.some((c) => c.id === session.id);
+                            return {
                               ...prev,
-                              connectors: prev.connectors.filter((c) => c.id !== id),
-                            }
-                          : prev
-                      )
-                    }
-                    onToast={showToast}
-                  />
-                )}
+                              chats: exists
+                                ? prev.chats.map((c) => (c.id === session.id ? session : c))
+                                : [session, ...prev.chats],
+                            };
+                          })
+                        }
+                        onDeleteSession={async (id: string) => {
+                          const remainingCount = workspace.chats.filter((c) => c.id !== id).length;
+                          if (remainingCount === 0) {
+                            await loadWorkspace();
+                            return;
+                          }
+                          setWorkspace((prev) => {
+                            if (!prev) return prev;
+                            const next = prev.chats.filter((c) => c.id !== id);
+                            return { ...prev, chats: next.length ? next : prev.chats };
+                          });
+                        }}
+                        onToast={showToast}
+                      />
+                    )}
 
-                {activeView === 'models' && (
-                  <ModelHubView
-                    models={workspace.models}
-                    settings={workspace.settings}
-                    onModelsUpdated={(models: ModelRegistryEntry[]) =>
-                      setWorkspace((prev) => (prev ? { ...prev, models } : prev))
-                    }
-                    onToast={showToast}
-                  />
-                )}
-
-                {activeView === 'terminal' && (
-                  <TerminalView
-                    models={workspace.models}
-                    connectors={workspace.connectors}
-                    sandboxFiles={workspace.sandboxFiles}
-                    backups={workspace.backups}
-                    settings={workspace.settings}
-                    onSaveSandboxFile={handleSaveSandboxFile}
-                    onDeleteSandboxFile={handleDeleteSandboxFile}
-                    onRestoreBackup={handleRestoreBackup}
-                    onUpdateSettings={handleUpdateSettings}
-                    onRunCampaignFromTerminal={(prompt) => {
-                      setCampaignDraftPrompt(prompt);
-                      setActiveView('campaign');
-                    }}
-                  />
-                )}
-
-                {activeView === 'agent' && (
-                  <AgentDeviceView
-                    sandboxFiles={workspace.sandboxFiles}
-                    backups={workspace.backups}
-                    auditLog={workspace.auditLog}
-                    deviceControlLog={workspace.deviceControlLog}
-                    agentTasks={workspace.agentTasks}
-                    settings={workspace.settings}
-                    onSaveSandboxFile={handleSaveSandboxFile}
-                    onRestoreBackup={handleRestoreBackup}
-                    onAgentTaskSaved={(task: AgentTask) =>
-                      setWorkspace((prev) =>
-                        prev
-                          ? {
+                    {activeView === 'connector' && (
+                      <UniversalConnectorView
+                        connectors={workspace.connectors}
+                        onSaved={(conn: ConnectorConfig) =>
+                          setWorkspace((prev) => {
+                            if (!prev) return prev;
+                            const exists = prev.connectors.some((c) => c.id === conn.id);
+                            const mapped = prev.connectors.map((c) =>
+                              conn.isDefault && c.id !== conn.id
+                                ? { ...c, isDefault: false }
+                                : c
+                            );
+                            return {
                               ...prev,
-                              agentTasks: [
-                                task,
-                                ...prev.agentTasks.filter((t) => t.id !== task.id),
-                              ],
-                            }
-                          : prev
-                      )
-                    }
-                    onDeviceLogAdded={(entry: DeviceControlLogEntry) =>
-                      setWorkspace((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              deviceControlLog: [entry, ...prev.deviceControlLog],
-                            }
-                          : prev
-                      )
-                    }
-                    onEmergencyStop={handleEmergencyStop}
-                    onUpdateSettings={handleUpdateSettings}
-                    onToast={showToast}
-                  />
-                )}
+                              connectors: exists
+                                ? mapped.map((c) => (c.id === conn.id ? conn : c))
+                                : [conn, ...mapped],
+                            };
+                          })
+                        }
+                        onDeleted={(id: string) =>
+                          setWorkspace((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  connectors: prev.connectors.filter((c) => c.id !== id),
+                                }
+                              : prev
+                          )
+                        }
+                        onToast={showToast}
+                      />
+                    )}
 
-                {activeView === 'prompts' && (
-                  <PromptLibraryView
-                    prompts={workspace.prompts}
-                    onPromptsUpdated={(prompts: PromptTemplate[]) =>
-                      setWorkspace((prev) => (prev ? { ...prev, prompts } : prev))
-                    }
-                    onUseInCampaign={(text) => {
-                      setCampaignDraftPrompt(text);
-                      setActiveView('campaign');
-                    }}
-                    onUseInChat={async (text) => {
-                      const firstChat = workspace.chats[0];
-                      if (firstChat) {
-                        setActiveView('chat');
-                        showToast('Template ready—paste or customize in Chat Studio.');
-                        navigator.clipboard.writeText(text);
-                      }
-                    }}
-                    onToast={showToast}
-                  />
-                )}
+                    {activeView === 'models' && (
+                      <ModelHubView
+                        models={workspace.models}
+                        settings={workspace.settings}
+                        onModelsUpdated={(models: ModelRegistryEntry[]) =>
+                          setWorkspace((prev) => (prev ? { ...prev, models } : prev))
+                        }
+                        onToast={showToast}
+                      />
+                    )}
 
-                {activeView === 'settings' && (
-                  <SettingsView
-                    settings={workspace.settings}
-                    connectors={workspace.connectors}
-                    onUpdateSettings={handleUpdateSettings}
-                    onToast={showToast}
-                  />
-                )}
+                    {activeView === 'terminal' && (
+                      <TerminalView
+                        models={workspace.models}
+                        connectors={workspace.connectors}
+                        sandboxFiles={workspace.sandboxFiles}
+                        backups={workspace.backups}
+                        settings={workspace.settings}
+                        onSaveSandboxFile={handleSaveSandboxFile}
+                        onDeleteSandboxFile={handleDeleteSandboxFile}
+                        onRestoreBackup={handleRestoreBackup}
+                        onUpdateSettings={handleUpdateSettings}
+                        onRunCampaignFromTerminal={(prompt) => {
+                          setCampaignDraftPrompt(prompt);
+                          setActiveView('campaign');
+                        }}
+                      />
+                    )}
+
+                    {activeView === 'agent' && (
+                      <AgentDeviceView
+                        sandboxFiles={workspace.sandboxFiles}
+                        backups={workspace.backups}
+                        auditLog={workspace.auditLog}
+                        deviceControlLog={workspace.deviceControlLog}
+                        agentTasks={workspace.agentTasks}
+                        settings={workspace.settings}
+                        onSaveSandboxFile={handleSaveSandboxFile}
+                        onRestoreBackup={handleRestoreBackup}
+                        onAgentTaskSaved={(task: AgentTask) =>
+                          setWorkspace((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  agentTasks: [
+                                    task,
+                                    ...prev.agentTasks.filter((t) => t.id !== task.id),
+                                  ],
+                                }
+                              : prev
+                          )
+                        }
+                        onDeviceLogAdded={(entry: DeviceControlLogEntry) =>
+                          setWorkspace((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  deviceControlLog: [entry, ...prev.deviceControlLog],
+                                }
+                              : prev
+                          )
+                        }
+                        onEmergencyStop={handleEmergencyStop}
+                        onUpdateSettings={handleUpdateSettings}
+                        onToast={showToast}
+                      />
+                    )}
+
+                    {activeView === 'prompts' && (
+                      <PromptLibraryView
+                        prompts={workspace.prompts}
+                        onPromptsUpdated={(prompts: PromptTemplate[]) =>
+                          setWorkspace((prev) => (prev ? { ...prev, prompts } : prev))
+                        }
+                        onUseInCampaign={(text) => {
+                          setCampaignDraftPrompt(text);
+                          setActiveView('campaign');
+                        }}
+                        onUseInChat={async (text) => {
+                          setChatDraftPrompt(text);
+                          setActiveView('chat');
+                          await copyTextSafely(text);
+                          showToast('Template loaded into Chat Studio composer.');
+                        }}
+                        onToast={showToast}
+                      />
+                    )}
+
+                    {activeView === 'settings' && (
+                      <SettingsView
+                        settings={workspace.settings}
+                        connectors={workspace.connectors}
+                        onUpdateSettings={handleUpdateSettings}
+                        onToast={showToast}
+                      />
+                    )}
+                  </Suspense>
+                </ErrorBoundary>
               </motion.div>
             </main>
           </div>
         </div>
 
-        {/* Phone-only Bottom Navigation Bar (< 600px, exact 64px height, shrink-0 so zero extra bottom gap) */}
+        {/* Phone-only Bottom Navigation Bar (< 600px, compact height for thumb ergonomics) */}
         {isPhone && (
           <nav
             aria-label="Primary mobile navigation"
-            className="h-16 shrink-0 bg-[#11161F] border-t border-[#232C3B] flex items-center justify-around px-1 z-30"
+            className="h-14 shrink-0 bg-[#11161F] border-t border-[#232C3B] flex items-center justify-around px-1 z-30"
           >
             {bottomNavTargets.map((viewId) => {
               const item = NAV_ITEMS.find((n) => n.id === viewId)!;
@@ -742,12 +858,12 @@ function WorkspaceShell({
                   key={item.id}
                   type="button"
                   onClick={() => setActiveView(item.id)}
-                  className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-lg transition-colors ${
+                  className={`flex-1 min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-lg transition-colors ${
                     active ? 'text-[#60A5FA]' : 'text-[#94A3B8]'
                   }`}
                 >
-                  <Icon className="w-6 h-6" />
-                  <span className="text-[12px] font-medium leading-none">
+                  <Icon className="w-5 h-5" />
+                  <span className="text-[11px] font-medium leading-none">
                     {item.shortLabel}
                   </span>
                 </button>
@@ -756,14 +872,14 @@ function WorkspaceShell({
             <button
               type="button"
               onClick={() => setMobileDrawerOpen(true)}
-              className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-lg transition-colors ${
+              className={`flex-1 min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-lg transition-colors ${
                 !bottomNavTargets.includes(activeView)
                   ? 'text-[#60A5FA]'
                   : 'text-[#94A3B8]'
               }`}
             >
-              <MoreHorizontal className="w-6 h-6" />
-              <span className="text-[12px] font-medium leading-none">More</span>
+              <MoreHorizontal className="w-5 h-5" />
+              <span className="text-[11px] font-medium leading-none">More</span>
             </button>
           </nav>
         )}
@@ -789,6 +905,39 @@ function WorkspaceShell({
                   <X className="w-5 h-5" />
                 </button>
               </div>
+
+              {/* Mobile Compute Backend Toggle inside Drawer */}
+              <div className="p-3 border-b border-[#232C3B] space-y-1.5">
+                <span className="block text-[11px] font-mono text-[#94A3B8]">
+                  Compute Backend
+                </span>
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#090C10] border border-[#232C3B]">
+                  {(
+                    [
+                      ['Auto', 'Auto'],
+                      ['WebGPU', 'GPU'],
+                      ['WASM', 'CPU'],
+                    ] as const
+                  ).map(([pref, label]) => {
+                    const selected = enginePreference === pref;
+                    const busy = runtimeStatus === 'loading' || runtimeStatus === 'inferring';
+                    return (
+                      <button
+                        key={pref}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void switchComputeBackend(pref)}
+                        className={`min-h-[36px] rounded-md text-xs font-mono font-semibold disabled:opacity-50 ${
+                          selected ? 'bg-[#2563EB] text-white' : 'text-[#94A3B8]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
                 {NAV_ITEMS.map((item) => {
                   const Icon = item.icon;
@@ -801,7 +950,7 @@ function WorkspaceShell({
                         setActiveView(item.id);
                         setMobileDrawerOpen(false);
                       }}
-                      className={`w-full min-h-[48px] flex items-center gap-3 px-3.5 rounded-xl text-[14px] font-medium ${
+                      className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-[14px] font-medium ${
                         active
                           ? 'bg-[#2563EB] text-white'
                           : 'text-[#94A3B8] hover:text-[#F1F5F9]'
@@ -837,7 +986,7 @@ function WorkspaceShell({
 
         {/* Toast Notification */}
         {toastMessage && (
-          <div className="fixed bottom-20 min-[600px]:bottom-5 left-3 right-3 min-[600px]:left-auto min-[600px]:right-5 z-50 px-4 py-3 rounded-xl bg-[#171E29] border border-[#2563EB]/60 text-[13px] text-[#F1F5F9] shadow-lg min-[600px]:max-w-sm">
+          <div className="fixed bottom-16 min-[600px]:bottom-5 left-3 right-3 min-[600px]:left-auto min-[600px]:right-5 z-50 px-4 py-3 rounded-xl bg-[#171E29] border border-[#2563EB]/60 text-[13px] text-[#F1F5F9] shadow-lg min-[600px]:max-w-sm">
             {toastMessage}
           </div>
         )}

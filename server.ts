@@ -36,6 +36,7 @@ import {
   deleteSandboxFile,
   getConnectorWithSecret,
   getPublicSnapshot,
+  normalizeSandboxPath,
   restoreBackup,
   saveAgentTask,
   saveCampaign,
@@ -286,9 +287,18 @@ async function startServer() {
 
         const cleaned = connectorResp.replyText
           .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
           .replace(/```$/i, '')
           .trim();
-        const parsed = JSON.parse(cleaned) as Partial<typeof copyResult>;
+        let parsed: Partial<typeof copyResult> = {};
+        try {
+          parsed = JSON.parse(cleaned || '{}') as Partial<typeof copyResult>;
+        } catch {
+          parsed = {
+            headline: 'Campaign Copy Draft',
+            bodyCopy: connectorResp.replyText,
+          };
+        }
         copyResult = {
           subjectLines: parsed.subjectLines?.length
             ? parsed.subjectLines
@@ -424,7 +434,7 @@ async function startServer() {
         captionText: result.captionText,
         imageSize,
         aspectRatio,
-        model: 'gemini-3-pro-image-preview',
+        model: 'gemini-3-pro-image',
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -500,12 +510,19 @@ async function startServer() {
       const ragContext = matchedChunks.slice(0, 5).join('\n\n');
 
       // Decide brain via AI Router
-      const activeConnector =
+      const defaultConn = !process.env.GEMINI_API_KEY
+        ? snapshot.connectors.find((c) => c.isDefault && c.isActive)
+        : undefined;
+      const targetConnectorId =
         session.aiMode === 'External' || (session.aiMode === 'Auto' && session.connectorId)
           ? session.connectorId
-            ? getConnectorWithSecret(session.connectorId)
-            : null
-          : null;
+          : session.aiMode === 'Auto' && defaultConn
+            ? defaultConn.id
+            : null;
+
+      const activeConnector = targetConnectorId
+        ? getConnectorWithSecret(targetConnectorId)
+        : null;
 
       let replyText = '';
       let thinkingContent: string | undefined;
@@ -596,90 +613,110 @@ async function startServer() {
   });
 
   app.post('/api/connectors/fetch-models', async (req, res) => {
-    const {
-      connectorId,
-      baseUrl,
-      authHeaderType = 'Bearer',
-      apiKey = '',
-      customHeaders = [],
-      providerPreset = 'Custom',
-      timeoutSec = 30,
-    } = req.body as {
-      connectorId?: string;
-      baseUrl: string;
-      authHeaderType?: 'Bearer' | 'x-api-key' | 'x-goog-api-key' | 'Custom';
-      apiKey?: string;
-      customHeaders?: Array<{ key: string; value: string }>;
-      providerPreset?: any;
-      timeoutSec?: number;
-    };
+    try {
+      const {
+        connectorId,
+        baseUrl,
+        authHeaderType = 'Bearer',
+        apiKey = '',
+        customHeaders = [],
+        providerPreset = 'Custom',
+        timeoutSec = 30,
+      } = req.body as {
+        connectorId?: string;
+        baseUrl: string;
+        authHeaderType?: 'Bearer' | 'x-api-key' | 'x-goog-api-key' | 'Custom';
+        apiKey?: string;
+        customHeaders?: Array<{ key: string; value: string }>;
+        providerPreset?: any;
+        timeoutSec?: number;
+      };
 
-    let resolvedKey = apiKey;
-    if (!resolvedKey && connectorId) {
-      resolvedKey = getConnectorWithSecret(connectorId)?.apiKey ?? '';
+      let resolvedKey = apiKey;
+      if (!resolvedKey && connectorId) {
+        resolvedKey = getConnectorWithSecret(connectorId)?.apiKey ?? '';
+      }
+
+      const result = await fetchModelsFromConnector({
+        baseUrl,
+        authHeaderType,
+        apiKey: resolvedKey,
+        customHeaders,
+        providerPreset,
+        timeoutSec,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        models: [],
+        modelsUrl: '',
+        error: err instanceof Error ? err.message : 'Failed to fetch connector models.',
+      });
     }
-
-    const result = await fetchModelsFromConnector({
-      baseUrl,
-      authHeaderType,
-      apiKey: resolvedKey,
-      customHeaders,
-      providerPreset,
-      timeoutSec,
-    });
-    res.json(result);
   });
 
   app.post('/api/connectors/test', async (req, res) => {
-    const {
-      connectorId,
-      baseUrl,
-      endpointPath = '/chat/completions',
-      authHeaderType = 'Bearer',
-      apiKey = '',
-      modelName,
-      customHeaders = [],
-      providerPreset = 'Custom',
-      timeoutSec = 30,
-    } = req.body as {
-      connectorId?: string;
-      baseUrl: string;
-      endpointPath?: string;
-      authHeaderType?: 'Bearer' | 'x-api-key' | 'x-goog-api-key' | 'Custom';
-      apiKey?: string;
-      modelName: string;
-      customHeaders?: Array<{ key: string; value: string }>;
-      providerPreset?: any;
-      timeoutSec?: number;
-    };
+    try {
+      const {
+        connectorId,
+        baseUrl,
+        endpointPath = '/chat/completions',
+        authHeaderType = 'Bearer',
+        apiKey = '',
+        modelName,
+        customHeaders = [],
+        providerPreset = 'Custom',
+        timeoutSec = 30,
+      } = req.body as {
+        connectorId?: string;
+        baseUrl: string;
+        endpointPath?: string;
+        authHeaderType?: 'Bearer' | 'x-api-key' | 'x-goog-api-key' | 'Custom';
+        apiKey?: string;
+        modelName: string;
+        customHeaders?: Array<{ key: string; value: string }>;
+        providerPreset?: any;
+        timeoutSec?: number;
+      };
 
-    let resolvedKey = apiKey;
-    if (!resolvedKey && connectorId) {
-      resolvedKey = getConnectorWithSecret(connectorId)?.apiKey ?? '';
-    }
+      let resolvedKey = apiKey;
+      if (!resolvedKey && connectorId) {
+        resolvedKey = getConnectorWithSecret(connectorId)?.apiKey ?? '';
+      }
 
-    const result = await testConnectorThreeStep({
-      baseUrl,
-      endpointPath,
-      authHeaderType,
-      apiKey: resolvedKey,
-      modelName,
-      customHeaders,
-      providerPreset,
-      timeoutSec,
-    });
+      const result = await testConnectorThreeStep({
+        baseUrl,
+        endpointPath,
+        authHeaderType,
+        apiKey: resolvedKey,
+        modelName,
+        customHeaders,
+        providerPreset,
+        timeoutSec,
+      });
 
-    if (connectorId) {
-      updateConnectorTelemetry(connectorId, {
-        lastTestStatus: result.status,
-        lastTestMessage: result.message,
-        lastLatencyMs: result.latencyMs,
-        lastTestAt: Date.now(),
-        availableModels: result.modelsFound.length ? result.modelsFound : undefined,
+      if (connectorId) {
+        updateConnectorTelemetry(connectorId, {
+          lastTestStatus: result.status,
+          lastTestMessage: result.message,
+          lastLatencyMs: result.latencyMs,
+          lastTestAt: Date.now(),
+          availableModels: result.modelsFound.length ? result.modelsFound : undefined,
+        });
+      }
+
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        status: 'FAILED',
+        latencyMs: 0,
+        fullUrl: '',
+        modelsFound: [],
+        modelListed: false,
+        responsePreview: '',
+        message: err instanceof Error ? err.message : 'Connector test failed.',
       });
     }
-
-    res.json(result);
   });
 
   app.post('/api/connectors', (req, res) => {
@@ -731,7 +768,8 @@ async function startServer() {
         brainUsed?: string;
       };
 
-    if (!filePath || !filePath.startsWith('/LokalStudio/')) {
+    const safePath = normalizeSandboxPath(filePath);
+    if (!safePath) {
       appendAuditLog({
         taskId,
         toolName: 'file_edit',
@@ -743,17 +781,17 @@ async function startServer() {
         brainUsed,
       });
       res.status(403).json({
-        error: 'Access denied. Path must remain inside /LokalStudio/ workspace.',
+        error: 'Access denied. Normalized path must remain inside /LokalStudio/ workspace.',
       });
       return;
     }
 
-    const { file, backup } = upsertSandboxFile(filePath, content, taskId);
+    const { file, backup } = upsertSandboxFile(safePath, String(content ?? ''), taskId);
     appendAuditLog({
       taskId,
       toolName: backup ? 'file_edit' : 'file_create',
-      action: backup ? `Edited ${filePath}` : `Created ${filePath}`,
-      targetPath: filePath,
+      action: backup ? `Edited ${safePath}` : `Created ${safePath}`,
+      targetPath: safePath,
       permissionResult: 'Allowed',
       userDecision: 'Allowed',
       resultSummary: backup
@@ -771,11 +809,12 @@ async function startServer() {
         taskId?: string;
         brainUsed?: string;
       };
-    if (!filePath) {
-      res.status(400).json({ error: 'filePath is required.' });
+    const safePath = filePath ? normalizeSandboxPath(filePath) : null;
+    if (!safePath) {
+      res.status(400).json({ error: 'Valid /LokalStudio/ filePath is required.' });
       return;
     }
-    const backup = deleteSandboxFile(filePath, taskId);
+    const backup = deleteSandboxFile(safePath, taskId);
     if (!backup) {
       res.status(404).json({ error: 'File not found.' });
       return;
@@ -783,8 +822,8 @@ async function startServer() {
     appendAuditLog({
       taskId,
       toolName: 'file_delete',
-      action: `Deleted ${filePath}`,
-      targetPath: filePath,
+      action: `Deleted ${safePath}`,
+      targetPath: safePath,
       permissionResult: 'Allowed',
       userDecision: 'Allowed',
       resultSummary: `Deleted file; backup preserved at ${backup.backupPath}.`,
@@ -887,6 +926,10 @@ async function startServer() {
   app.post('/api/settings', (req, res) => {
     const patch = req.body as Partial<WorkspaceSettings>;
     res.json({ settings: updateSettings(patch) });
+  });
+
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   const isProd = process.env.NODE_ENV === 'production';

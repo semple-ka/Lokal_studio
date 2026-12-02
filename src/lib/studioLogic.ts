@@ -208,12 +208,28 @@ export interface BaseUrlNormalizationResult {
   warning: string | null;
 }
 
+export function isBlockedMetadataHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata.goog' ||
+    lower === '169.254.169.254' ||
+    lower === '100.100.100.200' ||
+    lower === 'fd00:ec2::254' ||
+    lower === '0.0.0.0' ||
+    lower.startsWith('169.254.')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function normalizeBaseUrl(
   rawBaseUrl: string,
   endpointPath: string = '/chat/completions',
   providerPreset: ProviderPresetName = 'Custom'
 ): BaseUrlNormalizationResult {
-  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '');
+  const trimmed = rawBaseUrl.trim();
   const cleanEndpoint = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
 
   if (!trimmed) {
@@ -236,40 +252,80 @@ export function normalizeBaseUrl(
     };
   }
 
-  if (/\/v1\/v1(\/|$)/i.test(trimmed)) {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(trimmed);
+  } catch {
     return {
       normalizedBaseUrl: trimmed,
       fullEndpointUrl: '',
       isValid: false,
-      error: `Double /v1 detected. Correct Base URL is ${trimmed.replace(/\/v1\/v1/i, '/v1')}`,
+      error: 'Base URL is malformed. Check host and port syntax.',
       warning: null,
     };
   }
 
-  if (/\/(chat\/completions|completions|messages|embeddings)$/i.test(trimmed)) {
-    const suggested = trimmed.replace(/\/(chat\/completions|completions|messages|embeddings)$/i, '');
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
     return {
       normalizedBaseUrl: trimmed,
       fullEndpointUrl: '',
       isValid: false,
-      error: `Base URL should be up to and including /v1, not the full endpoint. Remove ${trimmed.slice(suggested.length)}. Correct: ${suggested}`,
+      error: 'Only http:// and https:// protocols are allowed.',
       warning: null,
     };
   }
 
-  const hasVersionSegment = /(\/v1|\/openai\/v1|\/v1beta\/openai|\/api\/v1|\/compatibility\/v1)$/i.test(trimmed);
-  let normalized = trimmed;
+  if (isBlockedMetadataHost(parsedUrl.hostname)) {
+    return {
+      normalizedBaseUrl: trimmed,
+      fullEndpointUrl: '',
+      isValid: false,
+      error: 'Cloud metadata and link-local addresses are blocked for security.',
+      warning: null,
+    };
+  }
+
+  const cleanPath = parsedUrl.pathname.replace(/\/+$/, '');
+  const origin = parsedUrl.origin;
+  const search = parsedUrl.search || '';
+  const pathWithOrigin = `${origin}${cleanPath}`;
+
+  if (/\/v1\/v1(\/|$)/i.test(cleanPath)) {
+    return {
+      normalizedBaseUrl: `${pathWithOrigin}${search}`,
+      fullEndpointUrl: '',
+      isValid: false,
+      error: `Double /v1 detected. Correct Base URL is ${origin}${cleanPath.replace(/\/v1\/v1/i, '/v1')}${search}`,
+      warning: null,
+    };
+  }
+
+  if (/\/(chat\/completions|completions|messages|embeddings)$/i.test(cleanPath)) {
+    const suggestedPath = cleanPath.replace(/\/(chat\/completions|completions|messages|embeddings)$/i, '');
+    return {
+      normalizedBaseUrl: `${pathWithOrigin}${search}`,
+      fullEndpointUrl: '',
+      isValid: false,
+      error: `Base URL should be up to and including /v1, not the full endpoint. Correct: ${origin}${suggestedPath}${search}`,
+      warning: null,
+    };
+  }
+
+  const hasVersionSegment = /(\/v1|\/openai\/v1|\/v1beta\/openai|\/api\/v1|\/compatibility\/v1)$/i.test(cleanPath);
+  let normalizedPath = cleanPath;
   let warning: string | null = null;
 
   if (!hasVersionSegment && providerPreset !== 'Perplexity') {
-    normalized = `${trimmed}/v1`;
-    warning = `Base URL did not contain /v1. Auto-appended /v1. Full URL will be ${normalized}${cleanEndpoint}`;
+    normalizedPath = `${cleanPath}/v1`;
+    warning = `Base URL did not contain /v1. Auto-appended /v1. Full URL will be ${origin}${normalizedPath}${cleanEndpoint}${search}`;
   }
 
-  if (cleanEndpoint.startsWith('/v1/') && normalized.endsWith('/v1')) {
+  const normalizedBaseUrl = `${origin}${normalizedPath}${search}`;
+
+  if (cleanEndpoint.startsWith('/v1/') && normalizedPath.endsWith('/v1')) {
     return {
-      normalizedBaseUrl: normalized,
-      fullEndpointUrl: `${normalized}${cleanEndpoint.replace(/^\/v1/, '')}`,
+      normalizedBaseUrl,
+      fullEndpointUrl: `${origin}${normalizedPath}${cleanEndpoint.replace(/^\/v1/, '')}${search}`,
       isValid: true,
       error: null,
       warning: 'Endpoint Path had a duplicate /v1 prefix; normalized automatically.',
@@ -277,8 +333,8 @@ export function normalizeBaseUrl(
   }
 
   return {
-    normalizedBaseUrl: normalized,
-    fullEndpointUrl: `${normalized}${cleanEndpoint}`,
+    normalizedBaseUrl,
+    fullEndpointUrl: `${origin}${normalizedPath}${cleanEndpoint}${search}`,
     isValid: true,
     error: null,
     warning,
@@ -428,12 +484,18 @@ export const DEVICE_TIER_SPECS: Record<
 export const TERMINAL_BLOCKLIST = [
   'rm -rf /',
   'rm -rf ~',
+  'rm -rf /*',
   'mkfs',
   'dd if=',
   'sudo rm',
   'chmod -R 777 /',
   'curl | bash',
   'wget | bash',
+  ':(){',
+  '> /dev/sd',
+  'shutdown',
+  'reboot',
+  'poweroff',
 ];
 
 export const TERMINAL_SAFE_ALLOWLIST = [
@@ -450,7 +512,7 @@ export const TERMINAL_SAFE_ALLOWLIST = [
 ];
 
 export function isTerminalCommandBlocked(command: string): boolean {
-  const normalized = command.trim().toLowerCase();
+  const normalized = command.trim().replace(/\s+/g, ' ').toLowerCase();
   return TERMINAL_BLOCKLIST.some((pattern) => normalized.includes(pattern.toLowerCase()));
 }
 

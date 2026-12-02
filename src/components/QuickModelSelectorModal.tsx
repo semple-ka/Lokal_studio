@@ -89,8 +89,11 @@ export const QuickModelSelectorModal: React.FC<QuickModelSelectorModalProps> = (
 
   async function handleReprobe() {
     setProbing(true);
-    await reprobeEngines();
-    setProbing(false);
+    try {
+      await reprobeEngines();
+    } finally {
+      setProbing(false);
+    }
   }
 
   return (

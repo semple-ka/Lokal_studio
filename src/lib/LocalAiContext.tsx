@@ -60,11 +60,13 @@ export interface LocalAiContextValue {
   ) => Promise<boolean>;
   loadCustomGgufFile: (file: File) => Promise<boolean>;
   ensureEngineReady: () => Promise<boolean>;
+  stopGeneration: () => void;
   runLocalChat: (params: {
     messages: LocalChatMessageInput[];
     temperature?: number;
     maxTokens?: number;
     onToken?: (accumulatedText: string) => void;
+    signal?: AbortSignal;
   }) => Promise<LocalInferenceResult>;
   generateLocalCampaignCopy: (params: {
     prompt: string;
@@ -159,16 +161,24 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
 
   const enginePreference = settings.localEnginePreference ?? 'Auto';
 
+  const lastErrorRef = useRef<string | null>(null);
+  lastErrorRef.current = lastError;
+
   const reprobeEngines = useCallback(async (forceResetWebGpu: boolean = false) => {
     setRuntimeStatus((prev) => (prev === 'idle' ? 'probing' : prev));
-    const gpu = await checkWebGpuSupport({ clearSessionBreaker: forceResetWebGpu });
-    setWebgpuAvailable(gpu.supported);
-    setWebgpuReason(gpu.reason ?? null);
+    try {
+      const gpu = await checkWebGpuSupport({ clearSessionBreaker: forceResetWebGpu });
+      setWebgpuAvailable(gpu.supported);
+      setWebgpuReason(gpu.reason ?? null);
 
-    const servers = await probeAllLocalhostServers();
-    setLocalhostServers(servers);
-    setRuntimeStatus((prev) => (prev === 'probing' ? (hybridLocalRuntime.isReady() ? 'ready' : 'idle') : prev));
-    return servers;
+      const servers = await probeAllLocalhostServers();
+      setLocalhostServers(servers);
+      return servers;
+    } finally {
+      setRuntimeStatus((prev) =>
+        prev === 'probing' ? (hybridLocalRuntime.isReady() ? 'ready' : 'idle') : prev
+      );
+    }
   }, []);
 
   // Probe WebGPU + WASM + localhost servers once on startup
@@ -251,7 +261,7 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
 
         setActiveEngine(result.engineUsed);
         setActiveQuant(quant);
-        setLastStartupMs(result.startupMs || lastStartupMs);
+        setLastStartupMs((prev) => result.startupMs || prev);
         setRuntimeStatus('ready');
         setLoadProgressPct(100);
         setLoadStatusText(`${finalModel.name} ready on ${result.engineUsed} (${result.effectiveCtx} ctx)`);
@@ -296,13 +306,14 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to initialize local model.';
         setLastError(msg);
+        lastErrorRef.current = msg;
         setRuntimeStatus('error');
         setActiveEngine('None');
         setLoadStatusText(msg);
         return false;
       }
     },
-    [activeModel?.id, lastStartupMs, onModelsUpdated, onToast, onUpdateSettings]
+    [activeModel?.id, onModelsUpdated, onToast, onUpdateSettings]
   );
 
   const loadCustomGgufFile = useCallback(
@@ -355,17 +366,28 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
     return await loadLocalModel(activeModel?.id);
   }, [activeModel?.id, loadLocalModel]);
 
+  const stopGeneration = useCallback(() => {
+    hybridLocalRuntime.abortActiveGeneration();
+    setRuntimeStatus((prev) =>
+      prev === 'inferring' ? (hybridLocalRuntime.isReady() ? 'ready' : 'idle') : prev
+    );
+    onToast('Generation stopped.');
+  }, [onToast]);
+
   const runLocalChat = useCallback(
     async (params: {
       messages: LocalChatMessageInput[];
       temperature?: number;
       maxTokens?: number;
       onToken?: (accumulatedText: string) => void;
+      signal?: AbortSignal;
     }): Promise<LocalInferenceResult> => {
       const ok = await ensureEngineReady();
       if (!ok) {
         throw new Error(
-          lastError || 'Local AI engine could not be initialized. Check WebGPU, WASM, or localhost servers.'
+          lastErrorRef.current ||
+            hybridLocalRuntime.getLastError() ||
+            'Local AI engine could not be initialized. Check WebGPU, WASM, or localhost servers.'
         );
       }
       setRuntimeStatus('inferring');
@@ -375,6 +397,7 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
           temperature: params.temperature ?? 0.6,
           maxTokens: params.maxTokens ?? settingsRef.current.outputLimit,
           onToken: params.onToken,
+          signal: params.signal,
           callbacks: {
             onProgress: (pct, text, engine) => {
               setLoadProgressPct(pct);
@@ -410,10 +433,11 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
         setRuntimeStatus('error');
         const msg = err instanceof Error ? err.message : 'Local inference failed.';
         setLastError(msg);
+        lastErrorRef.current = msg;
         throw err;
       }
     },
-    [ensureEngineReady, lastError, onToast]
+    [ensureEngineReady, onToast]
   );
 
   const generateLocalCampaignCopy = useCallback(
@@ -673,6 +697,7 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
         loadLocalModel,
         loadCustomGgufFile,
         ensureEngineReady,
+        stopGeneration,
         runLocalChat,
         generateLocalCampaignCopy,
         generateLocalAgentPlanContent,

@@ -35,37 +35,53 @@ export const PromptLibraryView: React.FC<PromptLibraryViewProps> = ({
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<PromptTemplate['category']>('Campaign');
   const [promptText, setPromptText] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (!title.trim() || !promptText.trim()) return;
-    const tpl: PromptTemplate = {
-      id: `prompt-${Date.now()}`,
-      title: title.trim(),
-      category,
-      promptText: promptText.trim(),
-    };
-    const res = await apiFetch('/api/prompts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(tpl),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      onPromptsUpdated(data.prompts);
-      setTitle('');
-      setPromptText('');
-      if (!isDesktop) setCompactTab('catalog');
-      onToast(`Added template "${tpl.title}".`);
+    if (!title.trim() || !promptText.trim() || isSaving) return;
+    setIsSaving(true);
+    try {
+      const tpl: PromptTemplate = {
+        id: `prompt-${Date.now()}`,
+        title: title.trim(),
+        category,
+        promptText: promptText.trim(),
+      };
+      const res = await apiFetch('/api/prompts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(tpl),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { prompts?: PromptTemplate[] };
+        if (data.prompts) onPromptsUpdated(data.prompts);
+        setTitle('');
+        setPromptText('');
+        if (!isDesktop) setCompactTab('catalog');
+        onToast(`Added template "${tpl.title}".`);
+      } else {
+        onToast('Unable to save template.');
+      }
+    } catch {
+      onToast('Network error saving template.');
+    } finally {
+      setIsSaving(false);
     }
   }
 
   async function handleDelete(id: string) {
-    const res = await apiFetch(`/api/prompts/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      const data = await res.json();
-      onPromptsUpdated(data.prompts);
-      onToast('Template deleted.');
+    try {
+      const res = await apiFetch(`/api/prompts/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        const data = (await res.json()) as { prompts?: PromptTemplate[] };
+        if (data.prompts) onPromptsUpdated(data.prompts);
+        onToast('Template deleted.');
+      } else {
+        onToast('Unable to delete template.');
+      }
+    } catch {
+      onToast('Network error deleting template.');
     }
   }
 
