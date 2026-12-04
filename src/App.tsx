@@ -7,6 +7,7 @@ import {
   Cpu,
   Image as ImageIcon,
   Layers,
+  Map,
   Menu,
   MessageSquare,
   MoreHorizontal,
@@ -62,6 +63,9 @@ const AgentDeviceView = lazy(() =>
 const PromptLibraryView = lazy(() =>
   import('./components/PromptLibraryView').then((m) => ({ default: m.PromptLibraryView }))
 );
+const ReadMapsView = lazy(() =>
+  import('./components/ReadMapsView').then((m) => ({ default: m.ReadMapsView }))
+);
 const SettingsView = lazy(() =>
   import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
 );
@@ -80,6 +84,7 @@ const NAV_ITEMS: Array<{
   { id: 'terminal', label: 'Terminal', shortLabel: 'Terminal', icon: TerminalIcon },
   { id: 'agent', label: 'Agent & Device', shortLabel: 'Agent', icon: ShieldAlert },
   { id: 'prompts', label: 'Prompt Library', shortLabel: 'Prompts', icon: BookOpen },
+  { id: 'readmaps', label: 'Read Maps', shortLabel: 'ReadMaps', icon: Map },
   { id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings },
 ];
 
@@ -824,6 +829,13 @@ function WorkspaceShell({
                           await copyTextSafely(text);
                           showToast('Template loaded into Chat Studio composer.');
                         }}
+                        onToast={showToast}
+                      />
+                    )}
+
+                    {activeView === 'readmaps' && (
+                      <ReadMapsView
+                        onSaveToSandbox={handleSaveSandboxFile}
                         onToast={showToast}
                       />
                     )}

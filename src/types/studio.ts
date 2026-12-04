@@ -7,6 +7,7 @@ export type WorkspaceView =
   | 'terminal'
   | 'agent'
   | 'prompts'
+  | 'readmaps'
   | 'settings';
 
 export type GeminiChatModelId =

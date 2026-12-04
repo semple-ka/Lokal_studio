@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
@@ -60,9 +61,52 @@ import {
   testConnectorThreeStep,
 } from './server/connectorService.ts';
 
+function resolveListenTarget(): { port: number; host: string } {
+  const args = process.argv.slice(2);
+  let cliPort: number | undefined;
+  let cliHost: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[++i]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) {
+        cliPort = parsed;
+      }
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) {
+        cliPort = parsed;
+      }
+    } else if (arg === '--host' && args[i + 1]) {
+      cliHost = args[++i];
+    } else if (arg.startsWith('--host=')) {
+      cliHost = arg.slice('--host='.length);
+    }
+  }
+
+  const envPort = process.env.PORT ? Number(process.env.PORT) : undefined;
+  const nginxPort = process.env.NGINX_PORT ? Number(process.env.NGINX_PORT) : undefined;
+  const fallbackPort = Number(process.env.DEFAULT_APP_PORT || 3000);
+  const safeEnvPort =
+    envPort && Number.isInteger(envPort) && envPort > 0 && envPort !== nginxPort
+      ? envPort
+      : undefined;
+
+  return {
+    port: cliPort ?? safeEnvPort ?? fallbackPort,
+    host: cliHost || process.env.HOST || '0.0.0.0',
+  };
+}
+
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json({ limit: '15mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
 
   app.get('/api/workspace', (_req, res) => {
     res.json(getPublicSnapshot());
@@ -933,12 +977,20 @@ async function startServer() {
   });
 
   const isProd = process.env.NODE_ENV === 'production';
+  const disableHmr = process.env.DISABLE_HMR === 'true';
+  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
+
   if (!isProd) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    viteServer = await createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: !disableHmr,
+        ws: disableHmr ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(viteServer.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
@@ -949,9 +1001,27 @@ async function startServer() {
     }
   }
 
-  const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Lokal Studio server running on http://0.0.0.0:${port}`);
+  const { port, host } = resolveListenTarget();
+
+  httpServer.on('error', (err) => {
+    console.error(`HTTP server error on ${host}:${port}:`, err);
+    process.exit(1);
+  });
+
+  const shutdown = async () => {
+    try {
+      await viteServer?.close();
+    } catch {
+      // ignore close errors during shutdown
+    }
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.once('SIGINT', () => void shutdown());
+  process.once('SIGTERM', () => void shutdown());
+
+  httpServer.listen(port, host, () => {
+    console.log(`Lokal Studio server running on http://${host}:${port}`);
   });
 }
 
