@@ -248,7 +248,7 @@ export const ModelHubView: React.FC<ModelHubViewProps> = ({
                 type="button"
                 disabled={runtimeStatus === 'loading' || runtimeStatus === 'inferring'}
                 onClick={() => void switchComputeBackend(pref)}
-                className={`min-h-[32px] px-2.5 rounded-lg text-xs font-mono font-semibold whitespace-nowrap transition-colors disabled:opacity-50 ${
+                className={`min-h-[38px] min-[600px]:min-h-[32px] px-2.5 rounded-lg text-xs font-mono font-semibold whitespace-nowrap transition-colors disabled:opacity-50 ${
                   enginePreference === pref
                     ? pref === 'WebGPU'
                       ? 'bg-[#16A34A] text-white'

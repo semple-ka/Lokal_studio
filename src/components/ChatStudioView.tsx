@@ -36,7 +36,7 @@ import {
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { useLocalAi } from '../lib/LocalAiContext';
 import { apiFetch, isStandaloneOfflineMode } from '../lib/standaloneWorkspace';
-import { copyTextSafely } from '../lib/browserUtils';
+import { copyTextSafely, safeParseJsonResponse } from '../lib/browserUtils';
 
 interface ChatStudioViewProps {
   chats: ChatSession[];
@@ -324,8 +324,14 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
       try {
         await executeLocalTurn(outgoing, activeChat);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Local inference failed.');
-        setInputText(outgoing);
+        const msg = err instanceof Error ? err.message : 'Local inference failed.';
+        const isAbort =
+          (err instanceof Error && err.name === 'AbortError') ||
+          /generation stopped by user|aborted/i.test(msg);
+        if (!isAbort) {
+          setError(msg);
+          setInputText(outgoing);
+        }
       } finally {
         setIsSending(false);
       }
@@ -341,25 +347,25 @@ export const ChatStudioView: React.FC<ChatStudioViewProps> = ({
           message: outgoing,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         session?: ChatSession;
         error?: string;
         offlineFallbackRecommended?: boolean;
-      };
+      }>(res);
       if (!res.ok) {
         if (
           activeChat.aiMode === 'Auto' &&
-          (res.status === 503 || data.offlineFallbackRecommended)
+          (res.status === 503 || data?.offlineFallbackRecommended)
         ) {
           onToast('Cloud server unavailable — auto-booting On-Device Local AI.');
           await executeLocalTurn(outgoing, activeChat);
           return;
         }
-        setError(data.error || 'Chat request failed.');
+        setError(data?.error || `Chat request failed (HTTP ${res.status}).`);
         setInputText(outgoing);
         return;
       }
-      if (data.session) {
+      if (data?.session) {
         onSaveSession(data.session);
       }
     } catch (err) {

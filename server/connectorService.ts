@@ -75,7 +75,8 @@ export async function fetchModelsFromConnector(params: {
 
   const modelsUrl = `${norm.normalizedBaseUrl}/models`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), (params.timeoutSec || 30) * 1000);
+  const safeTimeoutMs = Math.min(180, Math.max(5, params.timeoutSec || 30)) * 1000;
+  const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
 
   try {
     const res = await fetch(modelsUrl, {
@@ -180,7 +181,8 @@ export async function testConnectorThreeStep(params: {
       };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), (params.timeoutSec || 30) * 1000);
+  const safeTimeoutMs = Math.min(180, Math.max(5, params.timeoutSec || 30)) * 1000;
+  const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
 
   try {
     const res = await fetch(norm.fullEndpointUrl, {
@@ -300,10 +302,8 @@ export async function sendChatViaConnector(params: {
 
   const startedAt = Date.now();
   const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(),
-    (params.connector.timeoutSec || 30) * 1000
-  );
+  const safeTimeoutMs = Math.min(180, Math.max(5, params.connector.timeoutSec || 30)) * 1000;
+  const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
 
   try {
     const res = await fetch(norm.fullEndpointUrl, {
@@ -354,7 +354,10 @@ export async function sendChatViaConnector(params: {
 
     const isLocal =
       norm.fullEndpointUrl.includes('localhost') ||
-      norm.fullEndpointUrl.includes('127.0.0.1');
+      norm.fullEndpointUrl.includes('127.0.0.1') ||
+      norm.fullEndpointUrl.includes('[::1]') ||
+      norm.fullEndpointUrl.includes('10.0.2.2') ||
+      norm.fullEndpointUrl.includes('10.0.3.2');
     const costEstimate = isLocal ? 0 : Number(((tokensUsed / 1000) * 0.0015).toFixed(5));
 
     return {

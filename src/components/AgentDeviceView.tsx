@@ -22,7 +22,7 @@ import type {
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { useLocalAi } from '../lib/LocalAiContext';
 import { apiFetch } from '../lib/standaloneWorkspace';
-import { downloadFileSafely } from '../lib/browserUtils';
+import { downloadFileSafely, safeParseJsonResponse } from '../lib/browserUtils';
 
 interface AgentDeviceViewProps {
   sandboxFiles: SandboxFile[];
@@ -196,8 +196,8 @@ export const AgentDeviceView: React.FC<AgentDeviceViewProps> = ({
         body: JSON.stringify(newTask),
       });
       if (res.ok) {
-        const data = await res.json();
-        onAgentTaskSaved(data.task);
+        const data = await safeParseJsonResponse<{ task?: AgentTask }>(res);
+        if (data?.task) onAgentTaskSaved(data.task);
       }
 
       if (settings.defaultPermissionMode === 'Auto') {
@@ -239,8 +239,8 @@ export const AgentDeviceView: React.FC<AgentDeviceViewProps> = ({
         }),
       });
       if (devRes.ok) {
-        const d = await devRes.json();
-        onDeviceLogAdded(d.entry);
+        const d = await safeParseJsonResponse<{ entry?: DeviceControlLogEntry }>(devRes);
+        if (d?.entry) onDeviceLogAdded(d.entry);
       }
       setPendingApproval(null);
       onToast('Action denied and logged.');
@@ -276,8 +276,8 @@ export const AgentDeviceView: React.FC<AgentDeviceViewProps> = ({
       }),
     });
     if (devRes.ok) {
-      const d = await devRes.json();
-      onDeviceLogAdded(d.entry);
+      const d = await safeParseJsonResponse<{ entry?: DeviceControlLogEntry }>(devRes);
+      if (d?.entry) onDeviceLogAdded(d.entry);
     }
     setPendingApproval(null);
     onToast(`Approved and applied ${pendingApproval.targetPath}.`);

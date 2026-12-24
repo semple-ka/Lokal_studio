@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { MotionConfig, motion } from 'motion/react';
 import {
   BookOpen,
@@ -33,7 +33,7 @@ import type {
 import { useBreakpoint } from './lib/useBreakpoint';
 import { LocalAiProvider, useLocalAi } from './lib/LocalAiContext';
 import { apiFetch, isStandaloneOfflineMode } from './lib/standaloneWorkspace';
-import { copyTextSafely } from './lib/browserUtils';
+import { copyTextSafely, safeParseJsonResponse } from './lib/browserUtils';
 import { QuickModelSelectorModal } from './components/QuickModelSelectorModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
@@ -95,13 +95,14 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  async function loadWorkspace() {
+  const loadWorkspace = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
       const res = await apiFetch('/api/workspace');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as WorkspaceSnapshot;
+      const data = await safeParseJsonResponse<WorkspaceSnapshot>(res);
+      if (!data) throw new Error('Workspace returned an unreadable response.');
       setWorkspace(data);
     } catch (err) {
       setLoadError(
@@ -110,7 +111,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     void loadWorkspace();
@@ -119,9 +120,9 @@ export default function App() {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, []);
+  }, [loadWorkspace]);
 
-  function showToast(msg: string) {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
@@ -130,25 +131,29 @@ export default function App() {
       setToastMessage(null);
       toastTimerRef.current = null;
     }, 3400);
-  }
+  }, []);
 
-  async function handleUpdateSettings(patch: Partial<WorkspaceSettings>) {
+  const handleModelsUpdated = useCallback((models: ModelRegistryEntry[]) => {
+    setWorkspace((prev) => (prev ? { ...prev, models } : prev));
+  }, []);
+
+  const handleUpdateSettings = useCallback(async (patch: Partial<WorkspaceSettings>) => {
     try {
       const res = await apiFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
       });
-      const data = (await res.json()) as { settings?: WorkspaceSettings; error?: string };
-      if (!res.ok || !data.settings) {
-        showToast(data.error || 'Failed to persist settings.');
+      const data = await safeParseJsonResponse<{ settings?: WorkspaceSettings; error?: string }>(res);
+      if (!res.ok || !data?.settings) {
+        showToast(data?.error || 'Failed to persist settings.');
         return;
       }
       setWorkspace((prev) => (prev ? { ...prev, settings: data.settings! } : prev));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Network error updating settings.');
     }
-  }
+  }, [showToast]);
 
   if (loading) {
     return (
@@ -185,9 +190,7 @@ export default function App() {
         models={workspace.models}
         settings={workspace.settings}
         connectors={workspace.connectors}
-        onModelsUpdated={(models) =>
-          setWorkspace((prev) => (prev ? { ...prev, models } : prev))
-        }
+        onModelsUpdated={handleModelsUpdated}
         onUpdateSettings={handleUpdateSettings}
         onToast={showToast}
       >
@@ -289,9 +292,9 @@ function WorkspaceShell({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath, content, taskId }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = await safeParseJsonResponse<{ error?: string }>(res);
       if (!res.ok) {
-        showToast(data.error || 'Failed to save sandbox file.');
+        showToast(data?.error || 'Failed to save sandbox file.');
         return;
       }
       await loadWorkspace();
@@ -312,8 +315,8 @@ function WorkspaceShell({
         await loadWorkspace();
         showToast(`Deleted ${filePath} (backup created).`);
       } else {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        showToast(data.error || 'Failed to delete file.');
+        const data = await safeParseJsonResponse<{ error?: string }>(res);
+        showToast(data?.error || 'Failed to delete file.');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to delete file.');
@@ -331,8 +334,8 @@ function WorkspaceShell({
         await loadWorkspace();
         showToast('Restored file from backup.');
       } else {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        showToast(data.error || 'Backup restore failed.');
+        const data = await safeParseJsonResponse<{ error?: string }>(res);
+        showToast(data?.error || 'Backup restore failed.');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Backup restore failed.');

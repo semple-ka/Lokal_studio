@@ -54,10 +54,13 @@ declare global {
 
 export function isCapacitorAndroidRuntime(): boolean {
   if (typeof window === 'undefined') return false;
-  return Boolean(window.Capacitor?.isNativePlatform?.());
+  if (window.Capacitor?.isNativePlatform?.()) return true;
+  const proto = window.location?.protocol || '';
+  return proto === 'capacitor:' || proto === 'file:';
 }
 
 function normalizeClientSandboxPath(rawPath: string): string | null {
+  if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) return null;
   const cleaned = rawPath.trim().replace(/\\/g, '/');
   if (!cleaned.startsWith('/LokalStudio/') || cleaned === '/LokalStudio/') return null;
   const parts: string[] = [];
@@ -70,10 +73,65 @@ function normalizeClientSandboxPath(rawPath: string): string | null {
     }
   }
   const normalized = `/${parts.join('/')}`;
-  if (!normalized.startsWith('/LokalStudio/') || normalized === '/LokalStudio/') {
+  if (
+    !normalized.startsWith('/LokalStudio/') ||
+    normalized === '/LokalStudio/' ||
+    normalized.includes('\0')
+  ) {
     return null;
   }
   return normalized;
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '10.0.2.2' ||
+      parsed.hostname === '10.0.3.2'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function replaceLocalhostHost(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, '').replace(/^(https?:\/\/)localhost\b/i, '$1127.0.0.1');
+}
+
+function buildLocalRagContext(session: ChatSession, query: string): string {
+  const attachments = session.attachments ?? [];
+  if (attachments.length === 0) return '';
+  const terms = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+  const scored: Array<{ source: string; text: string; score: number }> = [];
+  for (const att of attachments) {
+    for (const chunk of att.chunks ?? []) {
+      const lower = chunk.toLowerCase();
+      let score = 0;
+      for (const term of terms) {
+        if (lower.includes(term)) score++;
+      }
+      if (score > 0 || terms.length === 0) {
+        scored.push({ source: att.fileName, text: chunk, score });
+      }
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const fallbackChunks = attachments.flatMap((a) =>
+    (a.chunks ?? []).slice(0, 1).map((c) => ({ source: a.fileName, text: c, score: 0 }))
+  );
+  const top = (scored.length > 0 ? scored : fallbackChunks).slice(0, 4);
+  if (top.length === 0) return '';
+  return top
+    .map((item, i) => `[Attachment ${i + 1}: ${item.source}]\n${item.text.slice(0, 900)}`)
+    .join('\n\n');
 }
 
 function createSeedState(): StandaloneState {
@@ -185,6 +243,7 @@ function saveState(state: StandaloneState): void {
   if (state.deviceControlLog.length > 150) state.deviceControlLog.length = 150;
   if (state.backups.length > 40) state.backups.length = 40;
   if (state.campaigns.length > 50) state.campaigns.length = 50;
+  if (state.agentTasks.length > 100) state.agentTasks.length = 100;
 
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -203,9 +262,19 @@ function saveState(state: StandaloneState): void {
       state.auditLog = state.auditLog.slice(0, 40);
       state.deviceControlLog = state.deviceControlLog.slice(0, 40);
       state.backups = state.backups.slice(0, 15);
+      state.agentTasks = state.agentTasks.slice(0, 40);
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
-      // Ignore unrecoverable quota overflow
+      // Last-resort trim: keep recent chat messages only
+      try {
+        state.chats = state.chats.map((c) => ({
+          ...c,
+          messages: c.messages.slice(-24),
+        }));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch {
+        // Ignore unrecoverable quota overflow
+      }
     }
   }
 }
@@ -290,8 +359,9 @@ async function callConnectorDirectly(params: {
       };
 
   const startedAt = Date.now();
+  const safeTimeoutMs = Math.min(180, Math.max(5, params.connector.timeoutSec || 30)) * 1000;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), (params.connector.timeoutSec || 30) * 1000);
+  const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
   try {
     const res = await params.rawFetch(norm.fullEndpointUrl, {
       method: 'POST',
@@ -331,9 +401,7 @@ async function callConnectorDirectly(params: {
       parsed.usage?.total_tokens ??
       (parsed.usage?.prompt_tokens ?? parsed.usage?.input_tokens ?? 0) +
         (parsed.usage?.completion_tokens ?? parsed.usage?.output_tokens ?? 0);
-    const isLocal =
-      norm.fullEndpointUrl.includes('localhost') ||
-      norm.fullEndpointUrl.includes('127.0.0.1');
+    const isLocal = isLoopbackUrl(norm.fullEndpointUrl);
     const costEstimate = isLocal ? 0 : Number(((tokensUsed / 1000) * 0.0015).toFixed(5));
     return { replyText: replyText.trim(), tokensUsed, latencyMs, costEstimate };
   } finally {
@@ -406,6 +474,9 @@ async function handleStandaloneApi(
 
   if (urlPath === '/api/chat/session' && method === 'POST') {
     const session = body as unknown as ChatSession;
+    if (!session?.id) {
+      return jsonResponse({ error: 'Chat session id is required.' }, 400);
+    }
     const idx = state.chats.findIndex((c) => c.id === session.id);
     if (idx >= 0) state.chats[idx] = session;
     else state.chats.unshift(session);
@@ -448,13 +519,30 @@ async function handleStandaloneApi(
     }
 
     try {
+      const ragContext = buildLocalRagContext(session, message);
+      const effectiveSystem = ragContext
+        ? `${session.systemInstruction}\n\nAttached Workspace Context:\n${ragContext}`
+        : session.systemInstruction;
       const result = await callConnectorDirectly({
         rawFetch,
         connector: activeConn,
         history: session.messages,
         userMessage: message,
-        systemInstruction: session.systemInstruction,
+        systemInstruction: effectiveSystem,
       });
+      const connIdx = state.connectors.findIndex((c) => c.id === activeConn.id);
+      if (connIdx >= 0) {
+        const cur = state.connectors[connIdx];
+        state.connectors[connIdx] = {
+          ...cur,
+          totalTokensUsed: cur.totalTokensUsed + result.tokensUsed,
+          totalCostEstimate: Number((cur.totalCostEstimate + result.costEstimate).toFixed(5)),
+          lastLatencyMs: result.latencyMs,
+          lastTestStatus: 'OK',
+          lastTestAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      }
       const userMsg: ChatMessage = {
         id: `msg-${Date.now()}-u`,
         role: 'user',
@@ -572,6 +660,19 @@ async function handleStandaloneApi(
           costUsd: result.costEstimate,
         }),
       };
+      const connIdx = state.connectors.findIndex((c) => c.id === activeConn.id);
+      if (connIdx >= 0) {
+        const cur = state.connectors[connIdx];
+        state.connectors[connIdx] = {
+          ...cur,
+          totalTokensUsed: cur.totalTokensUsed + result.tokensUsed,
+          totalCostEstimate: Number((cur.totalCostEstimate + result.costEstimate).toFixed(5)),
+          lastLatencyMs: result.latencyMs,
+          lastTestStatus: 'OK',
+          lastTestAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      }
       state.campaigns.unshift(campaign);
       saveState(state);
       return jsonResponse({ campaign });
@@ -585,6 +686,9 @@ async function handleStandaloneApi(
 
   if (urlPath === '/api/campaigns/update' && method === 'POST') {
     const campaign = body as unknown as CampaignBundle;
+    if (!campaign?.id) {
+      return jsonResponse({ error: 'Campaign id is required.' }, 400);
+    }
     const idx = state.campaigns.findIndex((c) => c.id === campaign.id);
     if (idx >= 0) state.campaigns[idx] = campaign;
     else state.campaigns.unshift(campaign);
@@ -601,6 +705,9 @@ async function handleStandaloneApi(
 
   if (urlPath === '/api/prompts' && method === 'POST') {
     const tpl = body as unknown as PromptTemplate;
+    if (!tpl?.id || !tpl?.title?.trim() || !tpl?.promptText?.trim()) {
+      return jsonResponse({ error: 'Prompt id, title, and promptText are required.' }, 400);
+    }
     const idx = state.prompts.findIndex((p) => p.id === tpl.id);
     if (idx >= 0) state.prompts[idx] = tpl;
     else state.prompts.unshift(tpl);
@@ -691,6 +798,9 @@ async function handleStandaloneApi(
 
   if (urlPath === '/api/agent/task' && method === 'POST') {
     const task = body as unknown as AgentTask;
+    if (!task?.id) {
+      return jsonResponse({ error: 'Agent task id is required.' }, 400);
+    }
     const idx = state.agentTasks.findIndex((t) => t.id === task.id);
     if (idx >= 0) state.agentTasks[idx] = task;
     else state.agentTasks.unshift(task);
@@ -745,16 +855,22 @@ async function handleStandaloneApi(
           const probeUrl =
             target.id === 'ollama'
               ? 'http://127.0.0.1:11434/api/tags'
-              : `${target.baseUrl.replace('localhost', '127.0.0.1')}/models`;
+              : `${replaceLocalhostHost(target.baseUrl)}/models`;
           const resp = await rawFetch(probeUrl, { signal: controller.signal });
           clearTimeout(timer);
           if (!resp.ok) {
             return { ...target, online: false, models: [], source: 'browser' as const };
           }
-          const json = (await resp.json()) as {
+          const raw = await resp.text();
+          let json: {
             models?: Array<{ name?: string }>;
             data?: Array<{ id?: string }>;
-          };
+          } = {};
+          try {
+            json = JSON.parse(raw) as typeof json;
+          } catch {
+            return { ...target, online: false, models: [], source: 'browser' as const };
+          }
           const discovered =
             target.id === 'ollama'
               ? (json.models ?? []).map((m) => m.name || '').filter(Boolean)
@@ -776,17 +892,26 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/local/chat' && method === 'POST') {
-    const baseUrl = String(body.baseUrl ?? '');
-    const endpoint = `${baseUrl.replace(/\/+$/, '').replace('localhost', '127.0.0.1')}/chat/completions`;
+    const baseUrl = String(body.baseUrl ?? '').trim();
+    if (!baseUrl || !isLoopbackUrl(baseUrl)) {
+      return jsonResponse(
+        { error: 'Only loopback URLs (localhost, 127.0.0.1, 10.0.2.2) are permitted for local chat.' },
+        403
+      );
+    }
+    const endpoint = `${replaceLocalhostHost(baseUrl)}/chat/completions`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90_000);
     try {
       const resp = await rawFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           model: body.model,
           messages: body.messages,
-          temperature: body.temperature ?? 0.6,
-          max_tokens: body.maxTokens ?? 800,
+          temperature: Math.min(2, Math.max(0, Number(body.temperature ?? 0.6))),
+          max_tokens: Math.min(8192, Math.max(16, Number(body.maxTokens ?? 800))),
           stream: false,
         }),
       });
@@ -814,11 +939,13 @@ async function handleStandaloneApi(
         {
           error:
             err instanceof Error
-              ? `Localhost server unreachable on Android: ${err.message}`
+              ? `Localhost server unreachable on device: ${err.message}`
               : 'Localhost server unreachable.',
         },
         503
       );
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -834,9 +961,12 @@ async function handleStandaloneApi(
       String(body.apiKey ?? '') ||
       (connectorId ? state.connectors.find((c) => c.id === connectorId)?.localApiKey ?? '' : '');
     const modelsUrl = `${norm.normalizedBaseUrl.split('?')[0]}/models`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await rawFetch(modelsUrl, {
         method: 'GET',
+        signal: controller.signal,
         headers: buildConnectorHeaders(
           (body.authHeaderType as AuthHeaderType) ?? 'Bearer',
           resolvedKey,
@@ -850,10 +980,19 @@ async function handleStandaloneApi(
       if (!res.ok) {
         return jsonResponse({ models: [], modelsUrl, error: `HTTP ${res.status}: ${text.slice(0, 140)}` });
       }
-      const json = JSON.parse(text) as {
+      let json: {
         data?: Array<{ id?: string }>;
         models?: Array<{ id?: string; name?: string }>;
       };
+      try {
+        json = JSON.parse(text) as typeof json;
+      } catch {
+        return jsonResponse({
+          models: [],
+          modelsUrl,
+          error: 'Endpoint returned a non-JSON response.',
+        });
+      }
       const models =
         json.data?.map((m) => m.id).filter((x): x is string => Boolean(x)) ??
         json.models?.map((m) => m.id || m.name).filter((x): x is string => Boolean(x)) ??
@@ -868,6 +1007,8 @@ async function handleStandaloneApi(
             ? `Direct fetch blocked or unreachable (${err.message})`
             : 'Unable to reach endpoint directly.',
       });
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -974,9 +1115,9 @@ async function handleStandaloneApi(
       customHeaders: Array.isArray(incoming.customHeaders)
         ? (incoming.customHeaders as Array<{ key: string; value: string }>)
         : existing?.customHeaders ?? [],
-      temperature: Number(incoming.temperature ?? existing?.temperature ?? 0.6),
-      maxTokens: Number(incoming.maxTokens ?? existing?.maxTokens ?? 1024),
-      timeoutSec: Number(incoming.timeoutSec ?? existing?.timeoutSec ?? 30),
+      temperature: Math.min(2, Math.max(0, Number(incoming.temperature ?? existing?.temperature ?? 0.6))),
+      maxTokens: Math.min(32768, Math.max(64, Number(incoming.maxTokens ?? existing?.maxTokens ?? 1024))),
+      timeoutSec: Math.min(180, Math.max(5, Number(incoming.timeoutSec ?? existing?.timeoutSec ?? 30))),
       supportsTools: Boolean(incoming.supportsTools ?? existing?.supportsTools ?? false),
       supportsVision: Boolean(incoming.supportsVision ?? existing?.supportsVision ?? false),
       isDefault: Boolean(incoming.isDefault ?? (state.connectors.length === 0)),
@@ -1005,10 +1146,11 @@ async function handleStandaloneApi(
     const id = decodeURIComponent(
       urlPath.replace('/api/connectors/', '').replace('/default', '')
     );
+    const exists = state.connectors.some((c) => c.id === id);
+    if (!exists) return jsonResponse({ error: 'Connector not found' }, 404);
     state.connectors = state.connectors.map((c) => ({ ...c, isDefault: c.id === id }));
     saveState(state);
-    const updated = state.connectors.find((c) => c.id === id);
-    if (!updated) return jsonResponse({ error: 'Connector not found' }, 404);
+    const updated = state.connectors.find((c) => c.id === id)!;
     const { localApiKey: _omit, ...publicConn } = updated;
     return jsonResponse({ connector: publicConn });
   }
@@ -1050,9 +1192,14 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
   try {
     const resp = await nativeFetch(input, init);
     const contentType = resp.headers.get('content-type') || '';
-    if (input === '/api/workspace' && (!resp.ok || !contentType.includes('application/json'))) {
+    const isBinaryDownload = input.includes('/export.zip') || contentType.includes('application/zip');
+    if (
+      !isBinaryDownload &&
+      (contentType.includes('text/html') ||
+        (input === '/api/workspace' && (!resp.ok || !contentType.includes('application/json'))))
+    ) {
       standaloneActive = true;
-      return handleStandaloneApi(nativeFetch, '/api/workspace', init);
+      return handleStandaloneApi(nativeFetch, input.split('?')[0], init);
     }
     return resp;
   } catch {

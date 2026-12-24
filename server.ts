@@ -107,6 +107,13 @@ async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '15mb' }));
+  app.use((err: Error & { status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err instanceof SyntaxError && err.status === 400) {
+      res.status(400).json({ error: 'Malformed JSON request payload.' });
+      return;
+    }
+    next(err);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -168,7 +175,7 @@ async function startServer() {
           const probeUrl =
             target.id === 'ollama'
               ? 'http://127.0.0.1:11434/api/tags'
-              : `${target.baseUrl.replace('localhost', '127.0.0.1')}/models`;
+              : `${target.baseUrl.replace(/^(https?:\/\/)localhost\b/i, '$1127.0.0.1')}/models`;
           const resp = await fetch(probeUrl, {
             method: 'GET',
             signal: controller.signal,
@@ -177,7 +184,8 @@ async function startServer() {
           if (!resp.ok) {
             return { ...target, online: false, models: [], source: 'server' as const };
           }
-          const json = (await resp.json()) as {
+          const raw = await resp.text();
+          const json = JSON.parse(raw) as {
             models?: Array<{ name?: string }>;
             data?: Array<{ id?: string }>;
           };
@@ -230,9 +238,10 @@ async function startServer() {
     }
 
     if (
-      parsedUrl.hostname !== 'localhost' &&
-      parsedUrl.hostname !== '127.0.0.1' &&
-      parsedUrl.hostname !== '::1'
+      (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') ||
+      (parsedUrl.hostname !== 'localhost' &&
+        parsedUrl.hostname !== '127.0.0.1' &&
+        parsedUrl.hostname !== '::1')
     ) {
       res.status(403).json({
         error: 'Only local loopback servers (localhost / 127.0.0.1) are permitted on /api/local/chat.',
@@ -240,7 +249,9 @@ async function startServer() {
       return;
     }
 
-    const endpoint = `${baseUrl.replace(/\/+$/, '').replace('localhost', '127.0.0.1')}/chat/completions`;
+    const endpoint = `${baseUrl
+      .replace(/\/+$/, '')
+      .replace(/^(https?:\/\/)localhost\b/i, '$1127.0.0.1')}/chat/completions`;
     const started = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 90_000);
@@ -253,18 +264,27 @@ async function startServer() {
         body: JSON.stringify({
           model: model || 'local-model',
           messages,
-          temperature,
-          max_tokens: maxTokens,
+          temperature: Math.min(2, Math.max(0, Number(temperature ?? 0.6))),
+          max_tokens: Math.min(8192, Math.max(16, Number(maxTokens ?? 800))),
           stream: false,
         }),
       });
       clearTimeout(timer);
-      const data = (await resp.json()) as {
+      const raw = await resp.text();
+      let data: {
         choices?: Array<{ message?: { content?: string } }>;
         usage?: { total_tokens?: number };
         model?: string;
         error?: { message?: string };
-      };
+      } = {};
+      try {
+        data = JSON.parse(raw) as typeof data;
+      } catch {
+        res.status(502).json({
+          error: `Localhost server returned non-JSON response (HTTP ${resp.status}).`,
+        });
+        return;
+      }
       if (!resp.ok) {
         res.status(resp.status).json({
           error: data.error?.message || `Localhost server returned HTTP ${resp.status}.`,
@@ -803,6 +823,9 @@ async function startServer() {
     const saved = upsertConnector({
       ...body,
       baseUrl: norm.normalizedBaseUrl,
+      temperature: Math.min(2, Math.max(0, Number(body.temperature ?? 0.6))),
+      maxTokens: Math.min(32768, Math.max(64, Number(body.maxTokens ?? 1024))),
+      timeoutSec: Math.min(180, Math.max(5, Number(body.timeoutSec ?? 30))),
     });
     res.json({ connector: saved });
   });
@@ -923,16 +946,19 @@ async function startServer() {
   });
 
   app.post('/api/terminal/log', (req, res) => {
-    const { command, resultSummary, brainUsed = 'Terminal' } = req.body as {
-      command: string;
-      resultSummary: string;
-      brainUsed?: string;
+    const body = (req.body ?? {}) as {
+      command?: unknown;
+      resultSummary?: unknown;
+      brainUsed?: unknown;
     };
+    const command = String(body.command ?? '').trim();
+    const resultSummary = String(body.resultSummary ?? '').trim();
+    const brainUsed = String(body.brainUsed ?? 'Terminal');
     const blocked = isTerminalCommandBlocked(command);
     const entry = appendAuditLog({
       taskId: `term-${Date.now()}`,
       toolName: 'terminal_run',
-      action: command,
+      action: command || '(empty)',
       targetPath: '/LokalStudio/sandbox/',
       permissionResult: blocked ? 'Blocked' : 'Allowed',
       userDecision: blocked ? 'Denied' : 'Allowed',

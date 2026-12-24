@@ -1,5 +1,55 @@
 import type { AspectRatioOption } from '../types/studio';
 
+declare global {
+  interface Window {
+    LokalAndroidBridge?: {
+      saveFile?: (filename: string, mimeType: string, base64Data: string) => boolean;
+    };
+  }
+}
+
+export async function safeParseJsonResponse<T = unknown>(res: Response): Promise<T | null> {
+  try {
+    const text = await res.text();
+    if (!text.trim()) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+async function tryAndroidBridgeDownload(
+  filename: string,
+  blob: Blob
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !window.LokalAndroidBridge?.saveFile) {
+    return false;
+  }
+  try {
+    const buffer = await blob.arrayBuffer();
+    const base64 = bytesToBase64(new Uint8Array(buffer));
+    return Boolean(
+      window.LokalAndroidBridge.saveFile(
+        filename,
+        blob.type || 'application/octet-stream',
+        base64
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function copyTextSafely(text: string): Promise<boolean> {
   if (!text) return false;
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -43,6 +93,10 @@ export async function downloadFileSafely(params: {
           type: params.mimeType || 'text/plain;charset=utf-8',
         });
 
+  if (await tryAndroidBridgeDownload(params.filename, blob)) {
+    return 'downloaded';
+  }
+
   let objectUrl = '';
   try {
     objectUrl = URL.createObjectURL(blob);
@@ -67,6 +121,25 @@ export async function downloadFileSafely(params: {
 
 export function downloadDataUrlSafely(dataUrl: string, filename: string): boolean {
   if (typeof document === 'undefined' || !dataUrl) return false;
+  if (typeof window !== 'undefined' && window.LokalAndroidBridge?.saveFile) {
+    try {
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx > 0) {
+        const meta = dataUrl.slice(5, commaIdx);
+        const rawPayload = dataUrl.slice(commaIdx + 1);
+        const mime = meta.split(';')[0] || 'application/octet-stream';
+        const isBase64 = /;base64/i.test(meta);
+        const base64Data = isBase64
+          ? rawPayload
+          : bytesToBase64(new TextEncoder().encode(decodeURIComponent(rawPayload)));
+        if (window.LokalAndroidBridge.saveFile(filename, mime, base64Data)) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to standard anchor download
+    }
+  }
   try {
     const link = document.createElement('a');
     link.href = dataUrl;

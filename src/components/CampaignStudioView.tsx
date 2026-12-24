@@ -31,6 +31,7 @@ import {
   downloadDataUrlSafely,
   downloadFileSafely,
   escapeHtml,
+  safeParseJsonResponse,
   sanitizeHttpUrl,
 } from '../lib/browserUtils';
 
@@ -156,12 +157,12 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
           aspectRatio,
         }),
       });
-      const imgData = (await imgRes.json()) as { imageUrl?: string; error?: string };
-      if (imgRes.ok && imgData.imageUrl) {
+      const imgData = await safeParseJsonResponse<{ imageUrl?: string; error?: string }>(imgRes);
+      if (imgRes.ok && imgData?.imageUrl) {
         imageUrl = imgData.imageUrl;
       } else {
         imageError =
-          imgData.error ||
+          imgData?.error ||
           'Cloud visual server offline — rendered on-device fallback preview card.';
         imageUrl = createOfflineVisualCardDataUrl({
           title: localCopy.headline,
@@ -216,7 +217,9 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(campaignDraft),
     });
-    const savedPayload = saveRes.ok ? await saveRes.json() : null;
+    const savedPayload = saveRes.ok
+      ? await safeParseJsonResponse<{ campaign?: CampaignBundle }>(saveRes)
+      : null;
     const savedCampaign = savedPayload?.campaign ?? campaignDraft;
 
     onCampaignSaved(savedCampaign);
@@ -256,18 +259,18 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
           visualStylePrompt,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         campaign?: CampaignBundle;
         error?: string;
         offlineFallbackRecommended?: boolean;
-      };
-      if (!res.ok || !data.campaign) {
-        if ((res.status === 503 || data.offlineFallbackRecommended) && !isConnectorBrain) {
+      }>(res);
+      if (!res.ok || !data?.campaign) {
+        if ((res.status === 503 || data?.offlineFallbackRecommended) && !isConnectorBrain) {
           onToast('Cloud server offline — falling back to On-Device Local AI.');
           await runLocalCampaignGeneration();
           return;
         }
-        setError(data.error || 'Failed to generate campaign.');
+        setError(data?.error || `Failed to generate campaign (HTTP ${res.status}).`);
         return;
       }
       const nextCampaign =
@@ -327,12 +330,12 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
           campaignId: activeCampaign.id,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         imageUrl?: string;
         error?: string;
         offlineFallbackRecommended?: boolean;
-      };
-      if (!res.ok || !data.imageUrl) {
+      }>(res);
+      if (!res.ok || !data?.imageUrl) {
         onCampaignSaved({
           ...activeCampaign,
           imageSize: sizeToUse,
@@ -343,7 +346,7 @@ export const CampaignStudioView: React.FC<CampaignStudioViewProps> = ({
             aspectRatio: activeCampaign.aspectRatio,
           }),
           imageError:
-            data.error ||
+            data?.error ||
             'Cloud image service offline — displaying on-device fallback card.',
         });
         onToast('Cloud visual offline — refreshed on-device fallback card.');

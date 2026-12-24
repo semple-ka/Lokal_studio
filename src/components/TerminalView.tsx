@@ -104,11 +104,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   }
 
   async function logCommand(command: string, resultSummary: string) {
-    await apiFetch('/api/terminal/log', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command, resultSummary, brainUsed: 'Terminal' }),
-    });
+    try {
+      await apiFetch('/api/terminal/log', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, resultSummary, brainUsed: 'Terminal' }),
+      });
+    } catch {
+      // Non-fatal: keep terminal interactive even if audit persistence fails
+    }
   }
 
   async function runCommand(rawInput: string) {

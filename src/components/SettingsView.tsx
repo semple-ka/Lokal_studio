@@ -318,7 +318,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             <span className="truncate flex items-center gap-1.5">
               <Cpu className="w-3.5 h-3.5 text-[#60A5FA] shrink-0" />
-              {activeModel.name}
+              {activeModel?.name ?? 'Qwen 3 0.5B'}
             </span>
             <span className="text-[#94A3B8] shrink-0">{getDisplayRamGb()} GB</span>
           </button>

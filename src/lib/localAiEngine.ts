@@ -250,9 +250,20 @@ export async function checkWebGpuSupport(options?: {
       }
     ).gpu;
 
-    const adapter = await gpu?.requestAdapter({ powerPreference: 'high-performance' });
+    const adapterPromise = gpu?.requestAdapter({ powerPreference: 'high-performance' });
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const adapter = adapterPromise
+      ? await Promise.race([
+          adapterPromise,
+          new Promise<null>((resolve) => {
+            timeoutId = setTimeout(() => resolve(null), 2500);
+          }),
+        ]).finally(() => {
+          if (timeoutId) clearTimeout(timeoutId);
+        })
+      : null;
     if (!adapter) {
-      return { supported: false, reason: 'No active WebGPU adapter detected' };
+      return { supported: false, reason: 'No active WebGPU adapter detected (or driver timed out)' };
     }
 
     const desc = (adapter.info?.description || '').toLowerCase();
@@ -321,13 +332,30 @@ export async function probeAllLocalhostServers(): Promise<LocalhostServerTarget[
   try {
     const resp = await apiFetch('/api/local/probe');
     if (resp.ok) {
-      const json = (await resp.json()) as { servers?: LocalhostServerTarget[] };
-      if (Array.isArray(json.servers)) {
-        serverSide = json.servers;
+      const text = await resp.text();
+      try {
+        const json = JSON.parse(text) as { servers?: LocalhostServerTarget[] };
+        if (Array.isArray(json.servers)) {
+          serverSide = json.servers;
+        }
+      } catch {
+        // Ignore non-JSON probe response
       }
     }
   } catch {
     // Ignore backend probe error; continue with browser-side probe
+  }
+
+  // Skip direct http://localhost probes on remote HTTPS web previews to avoid mixed-content noise
+  const isRemoteHttpsWeb =
+    typeof window !== 'undefined' &&
+    window.location?.protocol === 'https:' &&
+    window.location?.hostname !== 'localhost' &&
+    window.location?.hostname !== '127.0.0.1' &&
+    !window.Capacitor?.isNativePlatform?.();
+
+  if (isRemoteHttpsWeb) {
+    return serverSide;
   }
 
   const browserProbes = await Promise.all(
@@ -344,7 +372,8 @@ export async function probeAllLocalhostServers(): Promise<LocalhostServerTarget[
         const r = await fetch(probeUrl, { method: 'GET', signal: controller.signal });
         clearTimeout(timer);
         if (!r.ok) return target;
-        const json = (await r.json()) as {
+        const raw = await r.text();
+        const json = JSON.parse(raw) as {
           models?: Array<{ name?: string }>;
           data?: Array<{ id?: string }>;
         };
@@ -509,28 +538,37 @@ class HybridLocalRuntime {
         { suppressNativeLog: true, allowOffline: true }
       );
       callbacks?.onProgress?.(45, `Loading ${file.name} with q8_0 KV memory optimization...`, 'WASM');
-    await wllama.loadModel([file], {
-      n_ctx: profile.effectiveCtx,
-      n_batch: profile.nBatch,
-      n_ubatch: profile.nUbatch,
-      n_threads: profile.cpuThreads,
-      n_parallel: 1,
-      kv_unified: true,
-      cache_type_k: 'q8_0',
-      cache_type_v: 'q8_0',
-      ctx_shift: true,
-      n_keep: 128,
-      n_gpu_layers: 0,
-      token_embd_on_gpu: false,
-      no_kv_offload: true,
-    });
-    const startupMs = Math.round(performance.now() - start);
-    this.wllamaEngine = wllama;
-    this.loadedWllamaKey = `file:${file.name}`;
-    this.activeEngine = 'WASM';
-    this.activeLocalhost = null;
-    this.activeModelLabel = file.name;
-    this.activeEffectiveCtx = profile.effectiveCtx;
+      try {
+        await wllama.loadModel([file], {
+          n_ctx: profile.effectiveCtx,
+          n_batch: profile.nBatch,
+          n_ubatch: profile.nUbatch,
+          n_threads: profile.cpuThreads,
+          n_parallel: 1,
+          kv_unified: true,
+          cache_type_k: 'q8_0',
+          cache_type_v: 'q8_0',
+          ctx_shift: true,
+          n_keep: 128,
+          n_gpu_layers: 0,
+          token_embd_on_gpu: false,
+          no_kv_offload: true,
+        });
+      } catch (loadErr) {
+        try {
+          await wllama.exit();
+        } catch {
+          // Ignore cleanup errors on failed WASM init
+        }
+        throw loadErr;
+      }
+      const startupMs = Math.round(performance.now() - start);
+      this.wllamaEngine = wllama;
+      this.loadedWllamaKey = `file:${file.name}`;
+      this.activeEngine = 'WASM';
+      this.activeLocalhost = null;
+      this.activeModelLabel = file.name;
+      this.activeEffectiveCtx = profile.effectiveCtx;
     callbacks?.onProgress?.(100, `Loaded ${file.name} (${profile.effectiveCtx} ctx) in ${startupMs} ms`, 'WASM');
 
     return {
@@ -762,22 +800,22 @@ class HybridLocalRuntime {
           { default: wllamaWasmUrl },
           { suppressNativeLog: true, allowOffline: true }
         );
-        await wllama.loadModelFromUrl(ggufUrl, {
+        const loadOpts = (useCache: boolean) => ({
           n_ctx: wasmProfile.effectiveCtx,
           n_batch: wasmProfile.nBatch,
           n_ubatch: wasmProfile.nUbatch,
           n_threads: wasmProfile.cpuThreads,
           n_parallel: 1,
           kv_unified: true,
-          cache_type_k: 'q8_0',
-          cache_type_v: 'q8_0',
+          cache_type_k: 'q8_0' as const,
+          cache_type_v: 'q8_0' as const,
           ctx_shift: true,
           n_keep: 128,
           n_gpu_layers: 0,
           token_embd_on_gpu: false,
           no_kv_offload: true,
-          useCache: true,
-          progressCallback: ({ loaded, total }) => {
+          useCache,
+          progressCallback: ({ loaded, total }: { loaded: number; total: number }) => {
             const pct = total > 0 ? Math.max(5, Math.min(98, Math.round((loaded / total) * 100))) : 25;
             const mbLoaded = (loaded / 1024 / 1024).toFixed(0);
             const mbTotal = total > 0 ? (total / 1024 / 1024).toFixed(0) : '?';
@@ -788,6 +826,22 @@ class HybridLocalRuntime {
             );
           },
         });
+        try {
+          await wllama.loadModelFromUrl(ggufUrl, loadOpts(true));
+        } catch (cacheErr) {
+          const msg = cacheErr instanceof Error ? cacheErr.message : '';
+          if (/cache|quota|storage|opfs|indexeddb/i.test(msg)) {
+            callbacks?.onFallback?.('WebView storage quota hit — retrying GGUF stream without disk cache');
+            await wllama.loadModelFromUrl(ggufUrl, loadOpts(false));
+          } else {
+            try {
+              await wllama.exit();
+            } catch {
+              // Ignore cleanup error
+            }
+            throw cacheErr;
+          }
+        }
         const startupMs = Math.round(performance.now() - wasmStart);
         this.wllamaEngine = wllama;
         this.loadedWllamaKey = wasmKey;
@@ -929,7 +983,7 @@ class HybridLocalRuntime {
           await this.unloadBrowserEngines({ skipMlcUnload: true });
           this.activeEngine = 'None';
 
-          if (this.lastLoadedModel && this.lastPreference !== 'WebGPU') {
+          if (this.lastLoadedModel && this.lastPreference !== 'WebGPU' && !controller.signal.aborted) {
             params.callbacks?.onFallback?.(reason);
             await this.loadModelWithCascade({
               model: this.lastLoadedModel,
@@ -974,8 +1028,8 @@ class HybridLocalRuntime {
               accumulated += delta;
               params.onToken?.(accumulated);
               tokenStep++;
-              // Yield periodically so the UI thread stays cool & responsive under CPU WASM
-              if (tokenStep % 12 === 0) {
+              // Yield every 4 tokens so touch input & Stop stay responsive on mobile CPUs
+              if (tokenStep % 4 === 0) {
                 await new Promise((r) => setTimeout(r, 0));
               }
             }
@@ -1034,18 +1088,24 @@ class HybridLocalRuntime {
           this.activeLocalhostModel || this.activeLocalhost.models[0] || 'local-model';
 
         if (this.activeLocalhost.source === 'browser') {
-          const resp = await fetch(`${this.activeLocalhost.baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              model: targetModel,
-              messages: safeMessages,
-              temperature,
-              max_tokens: maxTokens,
-              stream: false,
-            }),
-          });
+          const reqTimeout = setTimeout(() => controller.abort(), 90_000);
+          let resp: Response;
+          try {
+            resp = await fetch(`${this.activeLocalhost.baseUrl}/chat/completions`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: JSON.stringify({
+                model: targetModel,
+                messages: safeMessages,
+                temperature,
+                max_tokens: maxTokens,
+                stream: false,
+              }),
+            });
+          } finally {
+            clearTimeout(reqTimeout);
+          }
           const raw = await resp.text();
           let data: {
             choices?: Array<{ message?: { content?: string } }>;
@@ -1091,12 +1151,22 @@ class HybridLocalRuntime {
             maxTokens,
           }),
         });
-        const data = (await resp.json()) as {
+        const raw = await resp.text();
+        let data: {
           replyText?: string;
           tokensUsed?: number;
           model?: string;
           error?: string;
-        };
+        } = {};
+        try {
+          data = JSON.parse(raw) as typeof data;
+        } catch {
+          if (!resp.ok) {
+            throw new Error(
+              `Localhost ${this.activeLocalhost.name} returned HTTP ${resp.status}.`
+            );
+          }
+        }
         if (!resp.ok) {
           throw new Error(data.error || `Localhost ${this.activeLocalhost.name} error.`);
         }

@@ -3,6 +3,7 @@ import { BookOpen, Plus, Send, Trash2 } from 'lucide-react';
 import type { PromptTemplate } from '../types/studio';
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { apiFetch } from '../lib/standaloneWorkspace';
+import { safeParseJsonResponse } from '../lib/browserUtils';
 
 interface PromptLibraryViewProps {
   prompts: PromptTemplate[];
@@ -54,8 +55,8 @@ export const PromptLibraryView: React.FC<PromptLibraryViewProps> = ({
         body: JSON.stringify(tpl),
       });
       if (res.ok) {
-        const data = (await res.json()) as { prompts?: PromptTemplate[] };
-        if (data.prompts) onPromptsUpdated(data.prompts);
+        const data = await safeParseJsonResponse<{ prompts?: PromptTemplate[] }>(res);
+        if (data?.prompts) onPromptsUpdated(data.prompts);
         setTitle('');
         setPromptText('');
         if (!isDesktop) setCompactTab('catalog');
@@ -74,8 +75,8 @@ export const PromptLibraryView: React.FC<PromptLibraryViewProps> = ({
     try {
       const res = await apiFetch(`/api/prompts/${id}`, { method: 'DELETE' });
       if (res.ok) {
-        const data = (await res.json()) as { prompts?: PromptTemplate[] };
-        if (data.prompts) onPromptsUpdated(data.prompts);
+        const data = await safeParseJsonResponse<{ prompts?: PromptTemplate[] }>(res);
+        if (data?.prompts) onPromptsUpdated(data.prompts);
         onToast('Template deleted.');
       } else {
         onToast('Unable to delete template.');

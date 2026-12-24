@@ -12,6 +12,7 @@ import { apiFetch } from '../lib/standaloneWorkspace';
 import {
   createOfflineVisualCardDataUrl,
   downloadDataUrlSafely,
+  safeParseJsonResponse,
 } from '../lib/browserUtils';
 
 interface GeneratedVisualItem {
@@ -66,12 +67,12 @@ export const VisualStudioView: React.FC<VisualStudioViewProps> = ({
           aspectRatio,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         imageUrl?: string;
         error?: string;
         offlineFallbackRecommended?: boolean;
-      };
-      if (!res.ok || !data.imageUrl) {
+      }>(res);
+      if (!res.ok || !data?.imageUrl) {
         const offlineCard = createOfflineVisualCardDataUrl({
           title: prompt.trim().slice(0, 72),
           subtitle: `Offline visual layout (${imageSize} · ${aspectRatio})`,
@@ -91,7 +92,7 @@ export const VisualStudioView: React.FC<VisualStudioViewProps> = ({
         setSelectedId(fallbackItem.id);
         if (!isDesktop) setCompactTab('canvas');
         setError(
-          data.error ||
+          data?.error ||
             'Cloud image service offline — showing on-device SVG preview card.'
         );
         return;

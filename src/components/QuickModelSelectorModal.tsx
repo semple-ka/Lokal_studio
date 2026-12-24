@@ -104,7 +104,7 @@ export const QuickModelSelectorModal: React.FC<QuickModelSelectorModalProps> = (
         role="dialog"
         aria-modal="true"
         aria-label="Local and Cloud AI Model Selector"
-        className="relative z-10 w-full min-[600px]:max-w-[680px] max-h-[88dvh] bg-[#11161F] border border-[#232C3B] rounded-t-2xl min-[600px]:rounded-2xl flex flex-col overflow-hidden"
+        className="relative z-10 w-full min-[600px]:max-w-[680px] max-h-[92dvh] bg-[#11161F] border border-[#232C3B] rounded-t-2xl min-[600px]:rounded-2xl flex flex-col overflow-hidden"
       >
         {/* Modal Header */}
         <div className="px-4 py-3 border-b border-[#232C3B] flex items-center justify-between gap-3 shrink-0">
@@ -124,7 +124,7 @@ export const QuickModelSelectorModal: React.FC<QuickModelSelectorModalProps> = (
             type="button"
             onClick={onClose}
             aria-label="Close selector"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[#94A3B8] hover:text-[#F1F5F9]"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[#94A3B8] hover:text-[#F1F5F9]"
           >
             <X className="w-5 h-5" />
           </button>
@@ -216,9 +216,9 @@ export const QuickModelSelectorModal: React.FC<QuickModelSelectorModalProps> = (
                 type="button"
                 onClick={handleReprobe}
                 disabled={probing}
-                className="inline-flex items-center gap-1 text-[#60A5FA] hover:text-[#93C5FD] font-mono"
+                className="min-h-[36px] px-2 inline-flex items-center gap-1.5 rounded-lg text-[#60A5FA] hover:text-[#93C5FD] font-mono"
               >
-                <RefreshCw className={`w-3 h-3 ${probing ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${probing ? 'animate-spin' : ''}`} />
                 Re-Probe
               </button>
             </div>
@@ -431,8 +431,8 @@ export const QuickModelSelectorModal: React.FC<QuickModelSelectorModalProps> = (
         </div>
 
         {/* Modal Footer */}
-        <div className="px-4 py-3 border-t border-[#232C3B] flex flex-wrap items-center justify-between gap-2 shrink-0 bg-[#090C10]">
-          <label className="cursor-pointer min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[#232C3B] bg-[#11161F] hover:border-[#334155] text-xs font-medium text-[#E2E8F0]">
+        <div className="px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[#232C3B] flex flex-wrap items-center justify-between gap-2 shrink-0 bg-[#090C10]">
+          <label className="cursor-pointer min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-lg border border-[#232C3B] bg-[#11161F] hover:border-[#334155] text-xs font-medium text-[#E2E8F0]">
             <HardDriveUpload className="w-3.5 h-3.5 text-[#2563EB]" />
             Load Local .gguf File (WASM)
             <input
@@ -455,7 +455,7 @@ export const QuickModelSelectorModal: React.FC<QuickModelSelectorModalProps> = (
               onClose();
               onOpenModelHub();
             }}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-[#171E29] hover:bg-[#1E293B] border border-[#232C3B] text-xs font-medium text-[#F1F5F9]"
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-lg bg-[#171E29] hover:bg-[#1E293B] border border-[#232C3B] text-xs font-medium text-[#F1F5F9]"
           >
             <Cpu className="w-3.5 h-3.5 text-[#60A5FA]" />
             Full Model Hub

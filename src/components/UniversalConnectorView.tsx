@@ -18,6 +18,7 @@ import type {
 import { normalizeBaseUrl, PROVIDER_PRESETS } from '../lib/studioLogic';
 import { useBreakpoint } from '../lib/useBreakpoint';
 import { apiFetch } from '../lib/standaloneWorkspace';
+import { safeParseJsonResponse } from '../lib/browserUtils';
 
 interface UniversalConnectorViewProps {
   connectors: ConnectorConfig[];
@@ -667,8 +668,8 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
                             method: 'POST',
                           });
                           if (res.ok) {
-                            const data = (await res.json()) as { connector?: ConnectorConfig };
-                            if (data.connector) {
+                            const data = await safeParseJsonResponse<{ connector?: ConnectorConfig }>(res);
+                            if (data?.connector) {
                               onSaved(data.connector);
                               onToast(`${c.name} set as default connector.`);
                             }

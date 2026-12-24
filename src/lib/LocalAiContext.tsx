@@ -186,6 +186,15 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
     void reprobeEngines();
   }, [reprobeEngines]);
 
+  // Listen for Android native low-memory pressure signals from MainActivity.onTrimMemory
+  useEffect(() => {
+    const onMemoryWarning = () => {
+      onToast('Low device memory detected — keeping compact context budget active.');
+    };
+    window.addEventListener('lokal:memory-warning', onMemoryWarning);
+    return () => window.removeEventListener('lokal:memory-warning', onMemoryWarning);
+  }, [onToast]);
+
   // Hardware-aware auto-fallback: if low-range OR < 2 GB free RAM, switch Qwen 3 0.5B -> SmolLM2 360M
   useEffect(() => {
     const rec = resolveHardwareRecommendedModelId(
@@ -424,6 +433,14 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
         }
         return res;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Local inference failed.';
+        const isUserAbort =
+          (err instanceof Error && err.name === 'AbortError') ||
+          /generation stopped by user|aborted/i.test(msg);
+        if (isUserAbort) {
+          setRuntimeStatus(hybridLocalRuntime.isReady() ? 'ready' : 'idle');
+          throw err;
+        }
         const gpuLossReason = hybridLocalRuntime.getWebGpuLostReason();
         if (gpuLossReason) {
           setWebgpuAvailable(false);
@@ -431,7 +448,6 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
           setActiveEngine('None');
         }
         setRuntimeStatus('error');
-        const msg = err instanceof Error ? err.message : 'Local inference failed.';
         setLastError(msg);
         lastErrorRef.current = msg;
         throw err;
