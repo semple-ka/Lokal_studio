@@ -1,21 +1,26 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Archive,
   ArrowLeft,
   Check,
   Copy,
   Download,
   FileCode2,
   FolderPlus,
+  RefreshCw,
   Search,
 } from 'lucide-react';
 import {
+  buildClientReadMapZipBytes,
   buildCombinedReadMapBundle,
   READMAP_MASTER_DOC,
   READMAP_VOLUMES,
+  READMAP_ZIP_FILENAME,
   type ReadMapPlatform,
   type ReadMapVolume,
 } from '../lib/readMapsData';
 import { useBreakpoint } from '../lib/useBreakpoint';
+import { apiFetch, isStandaloneOfflineMode } from '../lib/standaloneWorkspace';
 import { copyTextSafely, downloadFileSafely } from '../lib/browserUtils';
 
 interface ReadMapsViewProps {
@@ -44,6 +49,7 @@ export const ReadMapsView: React.FC<ReadMapsViewProps> = ({
   const [renderMode, setRenderMode] = useState<RenderMode>('formatted');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isSavingSandbox, setIsSavingSandbox] = useState(false);
+  const [isExportingZip, setIsExportingZip] = useState(false);
 
   const filteredVolumes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -134,6 +140,61 @@ export const ReadMapsView: React.FC<ReadMapsViewProps> = ({
     }
   }
 
+  async function handleDownloadZipPackage() {
+    if (isExportingZip) return;
+    setIsExportingZip(true);
+    try {
+      let zipBlob: Blob | null = null;
+      let sourceLabel = 'complete package';
+
+      if (!isStandaloneOfflineMode()) {
+        try {
+          const res = await apiFetch('/api/readmaps/export.zip');
+          if (res.ok && res.headers.get('content-type')?.includes('zip')) {
+            zipBlob = await res.blob();
+          }
+        } catch {
+          // Fall through to static archive or offline client packager
+        }
+      }
+
+      if (!zipBlob) {
+        try {
+          const staticRes = await fetch(`/downloads/${READMAP_ZIP_FILENAME}`);
+          if (staticRes.ok && staticRes.headers.get('content-type')?.includes('zip')) {
+            zipBlob = await staticRes.blob();
+            sourceLabel = 'packaged archive';
+          }
+        } catch {
+          // Fall through to in-memory ZIP generation
+        }
+      }
+
+      if (!zipBlob) {
+        const bytes = buildClientReadMapZipBytes();
+        zipBlob = new Blob([bytes as unknown as BlobPart], {
+          type: 'application/zip',
+        });
+        sourceLabel = 'offline Read Map ZIP';
+      }
+
+      const result = await downloadFileSafely({
+        filename: READMAP_ZIP_FILENAME,
+        content: zipBlob,
+        mimeType: 'application/zip',
+      });
+      if (result === 'downloaded') {
+        onToast(`Downloaded ${READMAP_ZIP_FILENAME} (${sourceLabel}).`);
+      } else {
+        onToast('ZIP download unavailable on this device.');
+      }
+    } catch {
+      onToast('Failed to export Read Map ZIP archive.');
+    } finally {
+      setIsExportingZip(false);
+    }
+  }
+
   async function handleSaveVolumeToSandbox(vol: ReadMapVolume) {
     if (isSavingSandbox) return;
     setIsSavingSandbox(true);
@@ -153,7 +214,7 @@ export const ReadMapsView: React.FC<ReadMapsViewProps> = ({
 
   const volumeCatalogPanel = (
     <section className="bg-[#11161F] border border-[#232C3B] rounded-2xl p-4 space-y-3">
-      <div className="flex items-start justify-between gap-2">
+      <div className="space-y-2.5">
         <div className="min-w-0">
           <h2 className="font-display text-[15px] font-bold text-[#F1F5F9]">
             Specification Volumes
@@ -162,14 +223,29 @@ export const ReadMapsView: React.FC<ReadMapsViewProps> = ({
             {READMAP_VOLUMES.length} files · {totalLines} lines · {totalWords.toLocaleString()} words
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void handleDownloadAllBundle()}
-          className="min-h-[36px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#3B82F6] text-[12px] font-semibold text-white flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Export All
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={isExportingZip}
+            onClick={() => void handleDownloadZipPackage()}
+            className="flex-1 min-h-[38px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#3B82F6] text-[12px] font-semibold text-white flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-60"
+          >
+            {isExportingZip ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Archive className="w-3.5 h-3.5" />
+            )}
+            {isExportingZip ? 'Building ZIP...' : 'Download ZIP'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleDownloadAllBundle()}
+            className="min-h-[38px] px-3 rounded-lg bg-[#090C10] border border-[#232C3B] hover:border-[#334155] text-[12px] font-medium text-[#E2E8F0] flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Bundle .md
+          </button>
+        </div>
       </div>
 
       {/* Search */}

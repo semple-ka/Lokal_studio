@@ -1,4 +1,12 @@
 import rootReadMap from '../../READMAP.md?raw';
+import {
+  DEPLOYMENT_QUICKSTART_README,
+  PWA_BLUEPRINT_FILES,
+} from './blueprintTemplates';
+import { buildZipArchive, crc32Hex, type ZipEntryInput } from './zipBuilder';
+
+export const READMAP_ZIP_FILENAME = 'lokal-studio-readmaps-package.zip';
+export const READMAP_ZIP_ROOT = 'lokal-studio-readmaps-package';
 
 export type ReadMapPlatform = 'Web/Node' | 'PWA' | 'Android APK';
 
@@ -155,4 +163,59 @@ export function buildCombinedReadMapBundle(): string {
   ).join('\n');
 
   return `${header}\n${body}`;
+}
+
+export function buildClientReadMapZipBytes(): Uint8Array {
+  const encoder = new TextEncoder();
+  const entries: ZipEntryInput[] = [];
+  const manifestFiles: Array<{
+    path: string;
+    category: string;
+    bytes: number;
+    crc32: string;
+  }> = [];
+  let totalUncompressedBytes = 0;
+
+  const addTextFile = (relativePath: string, category: string, content: string) => {
+    const bytes = encoder.encode(content);
+    entries.push({
+      path: `${READMAP_ZIP_ROOT}/${relativePath}`,
+      content: bytes,
+    });
+    manifestFiles.push({
+      path: relativePath,
+      category,
+      bytes: bytes.byteLength,
+      crc32: crc32Hex(bytes),
+    });
+    totalUncompressedBytes += bytes.byteLength;
+  };
+
+  addTextFile('PACKAGE_README.md', 'overview', DEPLOYMENT_QUICKSTART_README);
+  addTextFile('READMAP.md', 'readmap', READMAP_MASTER_DOC);
+
+  for (const vol of READMAP_VOLUMES) {
+    addTextFile(vol.repoPath, 'readmap-volume', vol.markdown);
+  }
+
+  for (const pwaFile of PWA_BLUEPRINT_FILES) {
+    addTextFile(pwaFile.archivePath, pwaFile.category, pwaFile.content);
+  }
+
+  const manifest = {
+    package: READMAP_ZIP_ROOT,
+    generatedAt: new Date().toISOString(),
+    source: 'client-offline-fallback',
+    platforms: ['Web/Node (Express + Vite 8)', 'Mobile Web PWA (Offline)', 'Android 8.0+ APK (Capacitor 6)'],
+    totalFiles: manifestFiles.length + 1,
+    totalUncompressedBytes,
+    files: manifestFiles,
+  };
+
+  entries.push({
+    path: `${READMAP_ZIP_ROOT}/MANIFEST.json`,
+    content: JSON.stringify(manifest, null, 2),
+  });
+
+  return buildZipArchive(entries);
 }

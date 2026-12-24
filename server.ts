@@ -60,6 +60,10 @@ import {
   sendChatViaConnector,
   testConnectorThreeStep,
 } from './server/connectorService.ts';
+import {
+  buildServerReadMapZip,
+  READMAP_ZIP_FILENAME,
+} from './server/readMapExport.ts';
 
 function resolveListenTarget(): { port: number; host: string } {
   const args = process.argv.slice(2);
@@ -130,6 +134,28 @@ async function startServer() {
         2
       )
     );
+  });
+
+  app.get('/api/readmaps/export.zip', (_req, res) => {
+    try {
+      const { zipBytes, manifest } = buildServerReadMapZip(process.cwd());
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${READMAP_ZIP_FILENAME}"`
+      );
+      res.setHeader('Content-Length', String(zipBytes.byteLength));
+      res.setHeader('X-ReadMap-File-Count', String(manifest.totalFiles));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(Buffer.from(zipBytes));
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Failed to build Read Map ZIP archive: ${err.message}`
+            : 'Failed to build Read Map ZIP archive.',
+      });
+    }
   });
 
   app.get('/api/local/probe', async (_req, res) => {
