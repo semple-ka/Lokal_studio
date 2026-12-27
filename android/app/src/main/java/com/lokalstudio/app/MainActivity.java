@@ -28,6 +28,7 @@ import java.io.OutputStream;
 
 public class MainActivity extends BridgeActivity {
     private static final int MAX_EXPORT_BYTES = 25 * 1024 * 1024;
+    private static final int MAX_BASE64_CHARS = ((MAX_EXPORT_BYTES + 2) / 3) * 4 + 1024;
     private static final int BG_DARK = Color.parseColor("#090C10");
 
     @Override
@@ -133,7 +134,13 @@ public class MainActivity extends BridgeActivity {
         }
         if (base.isEmpty()) base = "lokal-export.txt";
         if (base.length() > 120) {
-            base = base.substring(0, 120);
+            int dot = base.lastIndexOf('.');
+            if (dot > 0 && base.length() - dot <= 12) {
+                String ext = base.substring(dot);
+                base = base.substring(0, 120 - ext.length()) + ext;
+            } else {
+                base = base.substring(0, 120);
+            }
         }
         return base;
     }
@@ -141,11 +148,12 @@ public class MainActivity extends BridgeActivity {
     private final class LokalAndroidBridge {
         @JavascriptInterface
         public boolean saveFile(String filename, String mimeType, String base64Data) {
-            if (base64Data == null || base64Data.isEmpty()) return false;
+            if (base64Data == null || base64Data.isEmpty() || base64Data.length() > MAX_BASE64_CHARS) {
+                return false;
+            }
             final String safeName = sanitizeFilename(filename);
-            final String safeMime = (mimeType == null || mimeType.trim().isEmpty())
-                    ? "application/octet-stream"
-                    : mimeType.trim();
+            final String cleanedMime = mimeType == null ? "" : mimeType.replaceAll("[\\r\\n\\s]", "");
+            final String safeMime = cleanedMime.isEmpty() ? "application/octet-stream" : cleanedMime;
 
             final byte[] bytes;
             try {
@@ -169,9 +177,15 @@ public class MainActivity extends BridgeActivity {
                     Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                     if (uri == null) return false;
                     try (OutputStream out = resolver.openOutputStream(uri)) {
-                        if (out == null) return false;
+                        if (out == null) {
+                            resolver.delete(uri, null, null);
+                            return false;
+                        }
                         out.write(bytes);
                         out.flush();
+                    } catch (Exception writeErr) {
+                        resolver.delete(uri, null, null);
+                        throw writeErr;
                     }
                     values.clear();
                     values.put(MediaStore.Downloads.IS_PENDING, 0);

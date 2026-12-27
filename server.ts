@@ -103,6 +103,12 @@ function resolveListenTarget(): { port: number; host: string } {
   };
 }
 
+function clampFiniteNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
@@ -191,8 +197,8 @@ async function startServer() {
           };
           const discovered =
             target.id === 'ollama'
-              ? (json.models ?? []).map((m) => m.name || '').filter(Boolean)
-              : (json.data ?? []).map((m) => m.id || '').filter(Boolean);
+              ? (Array.isArray(json.models) ? json.models : []).map((m) => m?.name || '').filter(Boolean)
+              : (Array.isArray(json.data) ? json.data : []).map((m) => m?.id || '').filter(Boolean);
           return {
             ...target,
             online: true,
@@ -237,14 +243,13 @@ async function startServer() {
       return;
     }
 
+    const host = parsedUrl.hostname.toLowerCase();
     if (
       (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') ||
-      (parsedUrl.hostname !== 'localhost' &&
-        parsedUrl.hostname !== '127.0.0.1' &&
-        parsedUrl.hostname !== '::1')
+      (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]')
     ) {
       res.status(403).json({
-        error: 'Only local loopback servers (localhost / 127.0.0.1) are permitted on /api/local/chat.',
+        error: 'Only local loopback servers (localhost / 127.0.0.1 / [::1]) are permitted on /api/local/chat.',
       });
       return;
     }
@@ -264,8 +269,8 @@ async function startServer() {
         body: JSON.stringify({
           model: model || 'local-model',
           messages,
-          temperature: Math.min(2, Math.max(0, Number(temperature ?? 0.6))),
-          max_tokens: Math.min(8192, Math.max(16, Number(maxTokens ?? 800))),
+          temperature: clampFiniteNumber(temperature, 0, 2, 0.6),
+          max_tokens: Math.round(clampFiniteNumber(maxTokens, 16, 8192, 800)),
           stream: false,
         }),
       });
@@ -382,7 +387,10 @@ async function startServer() {
           .trim();
         let parsed: Partial<typeof copyResult> = {};
         try {
-          parsed = JSON.parse(cleaned || '{}') as Partial<typeof copyResult>;
+          const rawParsed: unknown = JSON.parse(cleaned || '{}');
+          if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+            parsed = rawParsed as Partial<typeof copyResult>;
+          }
         } catch {
           parsed = {
             headline: 'Campaign Copy Draft',
@@ -467,7 +475,7 @@ async function startServer() {
 
   app.post('/api/campaigns/update', (req, res) => {
     const campaign = req.body as CampaignBundle;
-    if (!campaign?.id) {
+    if (!campaign || typeof campaign !== 'object' || typeof campaign.id !== 'string' || !campaign.id.trim()) {
       res.status(400).json({ error: 'Campaign id is required.' });
       return;
     }
@@ -534,7 +542,7 @@ async function startServer() {
 
   app.post('/api/chat/session', (req, res) => {
     const session = req.body as ChatSession;
-    if (!session?.id) {
+    if (!session || typeof session !== 'object' || typeof session.id !== 'string' || !session.id.trim()) {
       res.status(400).json({ error: 'Chat session payload is invalid.' });
       return;
     }
@@ -823,9 +831,9 @@ async function startServer() {
     const saved = upsertConnector({
       ...body,
       baseUrl: norm.normalizedBaseUrl,
-      temperature: Math.min(2, Math.max(0, Number(body.temperature ?? 0.6))),
-      maxTokens: Math.min(32768, Math.max(64, Number(body.maxTokens ?? 1024))),
-      timeoutSec: Math.min(180, Math.max(5, Number(body.timeoutSec ?? 30))),
+      temperature: clampFiniteNumber(body.temperature, 0, 2, 0.6),
+      maxTokens: Math.round(clampFiniteNumber(body.maxTokens, 64, 32768, 1024)),
+      timeoutSec: Math.round(clampFiniteNumber(body.timeoutSec, 5, 180, 30)),
     });
     res.json({ connector: saved });
   });
@@ -853,13 +861,16 @@ async function startServer() {
   });
 
   app.post('/api/sandbox/file', (req, res) => {
-    const { filePath, content, taskId = 'manual-edit', brainUsed = 'User' } =
-      req.body as {
-        filePath: string;
-        content: string;
-        taskId?: string;
-        brainUsed?: string;
-      };
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      filePath?: unknown;
+      content?: unknown;
+      taskId?: unknown;
+      brainUsed?: unknown;
+    };
+    const filePath = typeof body.filePath === 'string' ? body.filePath : '';
+    const content = typeof body.content === 'string' ? body.content : String(body.content ?? '');
+    const taskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId : 'manual-edit';
+    const brainUsed = typeof body.brainUsed === 'string' && body.brainUsed.trim() ? body.brainUsed : 'User';
 
     const safePath = normalizeSandboxPath(filePath);
     if (!safePath) {
@@ -879,7 +890,7 @@ async function startServer() {
       return;
     }
 
-    const { file, backup } = upsertSandboxFile(safePath, String(content ?? ''), taskId);
+    const { file, backup } = upsertSandboxFile(safePath, content, taskId);
     appendAuditLog({
       taskId,
       toolName: backup ? 'file_edit' : 'file_create',
@@ -896,12 +907,14 @@ async function startServer() {
   });
 
   app.delete('/api/sandbox/file', (req, res) => {
-    const { filePath, taskId = 'manual-delete', brainUsed = 'User' } =
-      req.body as {
-        filePath?: string;
-        taskId?: string;
-        brainUsed?: string;
-      };
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      filePath?: unknown;
+      taskId?: unknown;
+      brainUsed?: unknown;
+    };
+    const filePath = typeof body.filePath === 'string' ? body.filePath : '';
+    const taskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId : 'manual-delete';
+    const brainUsed = typeof body.brainUsed === 'string' && body.brainUsed.trim() ? body.brainUsed : 'User';
     const safePath = filePath ? normalizeSandboxPath(filePath) : null;
     if (!safePath) {
       res.status(400).json({ error: 'Valid /LokalStudio/ filePath is required.' });
@@ -970,7 +983,7 @@ async function startServer() {
 
   app.post('/api/agent/task', (req, res) => {
     const task = req.body as AgentTask;
-    if (!task?.id) {
+    if (!task || typeof task !== 'object' || typeof task.id !== 'string' || !task.id.trim()) {
       res.status(400).json({ error: 'Agent task payload invalid.' });
       return;
     }
@@ -993,26 +1006,47 @@ async function startServer() {
   });
 
   app.post('/api/device/log', (req, res) => {
-    const body = req.body as {
-      taskId: string;
-      category: DeviceControlCategory;
-      deviceAction: string;
-      target: string;
-      permissionResult: 'Allowed' | 'Asked' | 'Denied' | 'Blocked';
-      userDecision: 'Allow Once' | 'Allow Always' | 'Deny' | 'Emergency Stop';
-      resultSummary: string;
-    };
-    const entry = appendDeviceLog(body);
+    const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const allowedPerm = new Set(['Allowed', 'Asked', 'Denied', 'Blocked']);
+    const allowedDecision = new Set(['Allow Once', 'Allow Always', 'Deny', 'Emergency Stop']);
+    const perm = typeof raw.permissionResult === 'string' && allowedPerm.has(raw.permissionResult)
+      ? (raw.permissionResult as 'Allowed' | 'Asked' | 'Denied' | 'Blocked')
+      : 'Asked';
+    const decision = typeof raw.userDecision === 'string' && allowedDecision.has(raw.userDecision)
+      ? (raw.userDecision as 'Allow Once' | 'Allow Always' | 'Deny' | 'Emergency Stop')
+      : 'Deny';
+    const entry = appendDeviceLog({
+      taskId: typeof raw.taskId === 'string' && raw.taskId.trim() ? raw.taskId : `dev-${Date.now()}`,
+      category: (typeof raw.category === 'string' ? raw.category : 'File Control') as DeviceControlCategory,
+      deviceAction: typeof raw.deviceAction === 'string' ? raw.deviceAction : 'Device action',
+      target: typeof raw.target === 'string' ? raw.target : '/LokalStudio/',
+      permissionResult: perm,
+      userDecision: decision,
+      resultSummary: typeof raw.resultSummary === 'string' ? raw.resultSummary : '',
+    });
     res.json({ entry });
   });
 
   app.post('/api/prompts', (req, res) => {
-    const tpl = req.body as PromptTemplate;
-    if (!tpl?.title || !tpl?.promptText) {
+    const tpl = req.body as Partial<PromptTemplate>;
+    const title = typeof tpl?.title === 'string' ? tpl.title.trim() : '';
+    const promptText = typeof tpl?.promptText === 'string' ? tpl.promptText.trim() : '';
+    if (!title || !promptText) {
       res.status(400).json({ error: 'Title and promptText are required.' });
       return;
     }
-    res.json({ prompts: upsertPromptTemplate(tpl) });
+    const id =
+      typeof tpl.id === 'string' && tpl.id.trim()
+        ? tpl.id.trim()
+        : `prompt-${crypto.randomUUID().slice(0, 8)}`;
+    res.json({
+      prompts: upsertPromptTemplate({
+        id,
+        title,
+        category: tpl.category ?? 'Campaign',
+        promptText,
+      }),
+    });
   });
 
   app.delete('/api/prompts/:id', (req, res) => {
@@ -1020,7 +1054,23 @@ async function startServer() {
   });
 
   app.post('/api/settings', (req, res) => {
-    const patch = req.body as Partial<WorkspaceSettings>;
+    const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<WorkspaceSettings>;
+    const patch: Partial<WorkspaceSettings> = { ...raw };
+    if (raw.freeRamGb !== undefined) {
+      patch.freeRamGb = clampFiniteNumber(raw.freeRamGb, 0.5, 128, 4.5);
+    }
+    if (raw.freeStorageGb !== undefined) {
+      patch.freeStorageGb = clampFiniteNumber(raw.freeStorageGb, 0.5, 4096, 42);
+    }
+    if (raw.monthlyCostLimitUsd !== undefined) {
+      patch.monthlyCostLimitUsd = clampFiniteNumber(raw.monthlyCostLimitUsd, 0, 100000, 10);
+    }
+    if (raw.contextWindow !== undefined && ![2048, 4096, 8192].includes(Number(raw.contextWindow))) {
+      delete patch.contextWindow;
+    }
+    if (raw.outputLimit !== undefined && ![300, 800, 1500].includes(Number(raw.outputLimit))) {
+      delete patch.outputLimit;
+    }
     res.json({ settings: updateSettings(patch) });
   });
 

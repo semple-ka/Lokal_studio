@@ -1,1 +1,0 @@
-var e=`/assets/wllama-DBdA1zH0.wasm`;export{e as default};

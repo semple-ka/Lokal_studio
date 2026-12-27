@@ -34,6 +34,9 @@ const WORKSPACE_FILE = path.join(DATA_DIR, 'workspace.json');
 
 export function normalizeSandboxPath(rawPath: string): string | null {
   if (!rawPath || typeof rawPath !== 'string') return null;
+  if (rawPath.includes('\0') || /%00/i.test(rawPath) || /%2e%2e/i.test(rawPath)) {
+    return null;
+  }
   const replaced = rawPath.trim().replace(/\\/g, '/');
   if (!replaced.startsWith('/')) return null;
   const normalized = path.posix.normalize(replaced);
@@ -228,7 +231,6 @@ function ensureLoaded(): PersistedData {
       }
 
       cachedData = parsed;
-      saveData(cachedData);
       return cachedData;
     } catch {
       // Fall back to fresh workspace if JSON is corrupted
@@ -409,13 +411,13 @@ export function updateConnectorTelemetry(
   }
 
   const current = data.connectors[idx];
+  const safeAddTokens = Number.isFinite(patch.addTokens) ? Math.max(0, Number(patch.addTokens)) : 0;
+  const safeAddCost = Number.isFinite(patch.addCost) ? Math.max(0, Number(patch.addCost)) : 0;
   const updated: StoredConnector = {
     ...current,
     ...patch,
-    totalTokensUsed: current.totalTokensUsed + (patch.addTokens ?? 0),
-    totalCostEstimate: Number(
-      (current.totalCostEstimate + (patch.addCost ?? 0)).toFixed(5)
-    ),
+    totalTokensUsed: current.totalTokensUsed + safeAddTokens,
+    totalCostEstimate: Number((current.totalCostEstimate + safeAddCost).toFixed(5)),
     updatedAt: Date.now(),
   };
   data.connectors[idx] = updated;
@@ -426,9 +428,15 @@ export function updateConnectorTelemetry(
 
 export function deleteConnector(connectorId: string): boolean {
   const data = ensureLoaded();
-  const next = data.connectors.filter((c) => c.id !== connectorId);
-  if (next.length === data.connectors.length) return false;
-  data.connectors = next;
+  const removed = data.connectors.find((c) => c.id === connectorId);
+  if (!removed) return false;
+  data.connectors = data.connectors.filter((c) => c.id !== connectorId);
+  if (removed.isDefault && data.connectors.length > 0 && !data.connectors.some((c) => c.isDefault)) {
+    data.connectors[0] = { ...data.connectors[0], isDefault: true };
+  }
+  data.chats = data.chats.map((chat) =>
+    chat.connectorId === connectorId ? { ...chat, connectorId: null } : chat
+  );
   saveData(data);
   return true;
 }
@@ -627,11 +635,16 @@ export function updateSettings(patch: Partial<WorkspaceSettings>): WorkspaceSett
 
 export function upsertPromptTemplate(tpl: PromptTemplate): PromptTemplate[] {
   const data = ensureLoaded();
-  const idx = data.prompts.findIndex((p) => p.id === tpl.id);
+  const safeId =
+    typeof tpl.id === 'string' && tpl.id.trim()
+      ? tpl.id.trim()
+      : `prompt-${crypto.randomUUID().slice(0, 8)}`;
+  const normalized: PromptTemplate = { ...tpl, id: safeId };
+  const idx = data.prompts.findIndex((p) => p.id === safeId);
   if (idx >= 0) {
-    data.prompts[idx] = tpl;
+    data.prompts[idx] = normalized;
   } else {
-    data.prompts.unshift(tpl);
+    data.prompts.unshift(normalized);
   }
   saveData(data);
   return data.prompts;

@@ -832,7 +832,16 @@ class HybridLocalRuntime {
           const msg = cacheErr instanceof Error ? cacheErr.message : '';
           if (/cache|quota|storage|opfs|indexeddb/i.test(msg)) {
             callbacks?.onFallback?.('WebView storage quota hit — retrying GGUF stream without disk cache');
-            await wllama.loadModelFromUrl(ggufUrl, loadOpts(false));
+            try {
+              await wllama.loadModelFromUrl(ggufUrl, loadOpts(false));
+            } catch (retryErr) {
+              try {
+                await wllama.exit();
+              } catch {
+                // Ignore cleanup error
+              }
+              throw retryErr;
+            }
           } else {
             try {
               await wllama.exit();
@@ -994,6 +1003,9 @@ class HybridLocalRuntime {
               deviceTier: this.lastDeviceTier,
               callbacks: params.callbacks,
             });
+            if (controller.signal.aborted || params.signal?.aborted) {
+              throw new Error('Generation stopped by user.');
+            }
             const retried = await this.generateChat({
               messages: params.messages,
               temperature,
@@ -1062,8 +1074,13 @@ class HybridLocalRuntime {
             const { compacted: tightMsgs, droppedTurns: tightDropped } =
               compactMessagesForContextBudget(params.messages, Math.floor(maxPromptBudget * 0.5));
             const { accumulated, tokensUsed } = await runWasmStream(tightMsgs);
+            if (controller.signal.aborted && !accumulated.trim()) {
+              throw new Error('Generation stopped by user.');
+            }
             return {
-              replyText: accumulated,
+              replyText: controller.signal.aborted
+                ? `${accumulated}\n\n[Generation stopped by user.]`
+                : accumulated,
               engineUsed: 'WASM',
               modelLabel: this.activeModelLabel || 'CPU WASM GGUF',
               tokensUsed: tokensUsed || Math.ceil(accumulated.length / 4),
@@ -1127,7 +1144,15 @@ class HybridLocalRuntime {
                 `Localhost ${this.activeLocalhost.name} returned HTTP ${resp.status}`
             );
           }
-          const replyText = data.choices?.[0]?.message?.content ?? '';
+          const rawChoice = data.choices?.[0]?.message?.content as unknown;
+          const replyText =
+            typeof rawChoice === 'string'
+              ? rawChoice
+              : Array.isArray(rawChoice)
+                ? rawChoice
+                    .map((p) => (typeof p === 'string' ? p : typeof (p as { text?: unknown })?.text === 'string' ? (p as { text: string }).text : ''))
+                    .join('')
+                : '';
           params.onToken?.(replyText);
           return {
             replyText,
@@ -1170,7 +1195,7 @@ class HybridLocalRuntime {
         if (!resp.ok) {
           throw new Error(data.error || `Localhost ${this.activeLocalhost.name} error.`);
         }
-        const replyText = data.replyText ?? '';
+        const replyText = typeof data.replyText === 'string' ? data.replyText : '';
         params.onToken?.(replyText);
         return {
           replyText,

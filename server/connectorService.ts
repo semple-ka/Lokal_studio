@@ -6,6 +6,54 @@ import type {
 } from '../src/types/studio.ts';
 import { normalizeBaseUrl } from '../src/lib/studioLogic.ts';
 
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'upgrade',
+]);
+
+function clampTimeoutMs(timeoutSec: unknown): number {
+  const num = Number(timeoutSec);
+  const safeSec = Number.isFinite(num) ? Math.min(180, Math.max(5, num)) : 30;
+  return safeSec * 1000;
+}
+
+function extractMessageText(parsed: {
+  choices?: Array<{ message?: { content?: unknown } }>;
+  content?: Array<{ text?: unknown }>;
+}): string {
+  const choiceContent = parsed.choices?.[0]?.message?.content;
+  if (typeof choiceContent === 'string') return choiceContent;
+  if (Array.isArray(choiceContent)) {
+    const joined = choiceContent
+      .map((part) => (typeof part === 'string' ? part : typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
+      .join('');
+    if (joined) return joined;
+  }
+  const anthropicText = parsed.content?.[0]?.text;
+  if (typeof anthropicText === 'string') return anthropicText;
+  return '';
+}
+
+function isLoopbackEndpoint(urlStr: string): boolean {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '10.0.2.2' ||
+      host === '10.0.3.2'
+    );
+  } catch {
+    return false;
+  }
+}
+
 function buildHeaders(
   authHeaderType: AuthHeaderType,
   apiKey: string,
@@ -32,10 +80,11 @@ function buildHeaders(
     headers['anthropic-version'] = '2023-06-01';
   }
 
-  for (const h of customHeaders) {
+  for (const h of Array.isArray(customHeaders) ? customHeaders : []) {
+    if (!h || typeof h.key !== 'string' || typeof h.value !== 'string') continue;
     const cleanKey = h.key.replace(/[\r\n]/g, '').trim();
     const cleanVal = h.value.replace(/[\r\n]/g, '').trim();
-    if (cleanKey && cleanVal) {
+    if (cleanKey && cleanVal && !FORBIDDEN_CUSTOM_HEADERS.has(cleanKey.toLowerCase())) {
       headers[cleanKey] = cleanVal;
     }
   }
@@ -75,7 +124,7 @@ export async function fetchModelsFromConnector(params: {
 
   const modelsUrl = `${norm.normalizedBaseUrl}/models`;
   const controller = new AbortController();
-  const safeTimeoutMs = Math.min(180, Math.max(5, params.timeoutSec || 30)) * 1000;
+  const safeTimeoutMs = clampTimeoutMs(params.timeoutSec);
   const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
 
   try {
@@ -103,10 +152,13 @@ export async function fetchModelsFromConnector(params: {
         error: `Endpoint returned non-JSON response (${text.slice(0, 120).replace(/\s+/g, ' ')})`,
       };
     }
-    const list =
-      json.data?.map((m) => m.id).filter((x): x is string => Boolean(x)) ??
-      json.models?.map((m) => m.id || m.name).filter((x): x is string => Boolean(x)) ??
-      [];
+    const list = Array.isArray(json.data)
+      ? json.data.map((m) => (typeof m?.id === 'string' ? m.id : '')).filter(Boolean)
+      : Array.isArray(json.models)
+        ? json.models
+            .map((m) => (typeof m?.id === 'string' ? m.id : typeof m?.name === 'string' ? m.name : ''))
+            .filter(Boolean)
+        : [];
     return { models: list.slice(0, 80), modelsUrl };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -181,7 +233,7 @@ export async function testConnectorThreeStep(params: {
       };
 
   const controller = new AbortController();
-  const safeTimeoutMs = Math.min(180, Math.max(5, params.timeoutSec || 30)) * 1000;
+  const safeTimeoutMs = clampTimeoutMs(params.timeoutSec);
   const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
 
   try {
@@ -213,13 +265,10 @@ export async function testConnectorThreeStep(params: {
     let extracted = text.slice(0, 200);
     try {
       const parsed = JSON.parse(text) as {
-        choices?: Array<{ message?: { content?: string } }>;
-        content?: Array<{ text?: string }>;
+        choices?: Array<{ message?: { content?: unknown } }>;
+        content?: Array<{ text?: unknown }>;
       };
-      extracted =
-        parsed.choices?.[0]?.message?.content ??
-        parsed.content?.[0]?.text ??
-        text.slice(0, 200);
+      extracted = extractMessageText(parsed) || text.slice(0, 200);
     } catch {
       // Keep raw slice
     }
@@ -302,7 +351,7 @@ export async function sendChatViaConnector(params: {
 
   const startedAt = Date.now();
   const controller = new AbortController();
-  const safeTimeoutMs = Math.min(180, Math.max(5, params.connector.timeoutSec || 30)) * 1000;
+  const safeTimeoutMs = clampTimeoutMs(params.connector.timeoutSec);
   const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
 
   try {
@@ -342,22 +391,14 @@ export async function sendChatViaConnector(params: {
       );
     }
 
-    const replyText =
-      parsed.choices?.[0]?.message?.content ??
-      parsed.content?.[0]?.text ??
-      '';
+    const replyText = extractMessageText(parsed);
 
     const tokensUsed =
       parsed.usage?.total_tokens ??
       (parsed.usage?.prompt_tokens ?? parsed.usage?.input_tokens ?? 0) +
         (parsed.usage?.completion_tokens ?? parsed.usage?.output_tokens ?? 0);
 
-    const isLocal =
-      norm.fullEndpointUrl.includes('localhost') ||
-      norm.fullEndpointUrl.includes('127.0.0.1') ||
-      norm.fullEndpointUrl.includes('[::1]') ||
-      norm.fullEndpointUrl.includes('10.0.2.2') ||
-      norm.fullEndpointUrl.includes('10.0.3.2');
+    const isLocal = isLoopbackEndpoint(norm.fullEndpointUrl);
     const costEstimate = isLocal ? 0 : Number(((tokensUsed / 1000) * 0.0015).toFixed(5));
 
     return {

@@ -1,0 +1,55 @@
+{
+  "prompt_version": "3.1",
+  "cycle_counter": 1,
+  "last_cycle_id": "evo-20261227-01",
+  "last_cycle_status": "NO_OP",
+  "consecutive_no_op": 1,
+  "consecutive_probed_failed": {},
+  "candidate_retry_count": {},
+  "blocked_on": null,
+  "mid_cycle": null,
+  "kpi_baselines": {
+    "health_latency_ms": {
+      "median": 5.75,
+      "mad": 1.89,
+      "n": 5,
+      "measured_at": "2026-12-27T03:01:39-08:00"
+    },
+    "health_error_rate": {
+      "median": 0,
+      "mad": 0,
+      "n": 5,
+      "measured_at": "2026-12-27T03:01:39-08:00"
+    },
+    "tsc_exit_code": {
+      "median": 0,
+      "mad": 0,
+      "n": 1,
+      "measured_at": "2026-12-27T03:17:51-08:00"
+    },
+    "unit_test_pass_count": {
+      "median": 7,
+      "mad": 0,
+      "n": 1,
+      "measured_at": "2026-12-27T03:17:51-08:00"
+    },
+    "build_duration_ms": {
+      "median": 6177,
+      "mad": 203,
+      "n": 5,
+      "measured_at": "2026-12-27T03:18:36-08:00"
+    },
+    "npm_audit_vulns": {
+      "median": 0,
+      "mad": 0,
+      "n": 1,
+      "measured_at": "2026-12-27T03:01:39-08:00"
+    },
+    "static_security_findings": {
+      "median": 1,
+      "mad": 0,
+      "n": 1,
+      "measured_at": "2026-12-27T03:01:39-08:00"
+    }
+  }
+}

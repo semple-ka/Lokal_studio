@@ -1,0 +1,35 @@
+# Section 15 — KPI Registry (C16 Cross-KPI Awareness)
+# Max 20 KPIs per Section 5.
+version: "3.1"
+kpis:
+  - name: health_latency_ms
+    class: STOCHASTIC
+    measurement: "5x HTTP GET http://127.0.0.1:3000/api/health response time (ms)"
+    margin: 0.25
+    direction: lower-is-better
+  - name: health_error_rate
+    class: STOCHASTIC
+    measurement: "fraction of non-200 responses across HTTP GET http://127.0.0.1:3000/api/health probes"
+    margin: 0.05
+    direction: lower-is-better
+  - name: tsc_exit_code
+    class: DETERMINISTIC
+    measurement: "npm run lint (tsc --noEmit) exit code"
+    direction: lower-is-better
+  - name: unit_test_pass_count
+    class: DETERMINISTIC
+    measurement: "npm test (node --import tsx --test tests/*.test.ts) passing test count"
+    direction: higher-is-better
+  - name: build_duration_ms
+    class: STOCHASTIC
+    measurement: "5x sequential npm run build (vite build) wall-clock duration (ms)"
+    margin: 0.25
+    direction: lower-is-better
+  - name: npm_audit_vulns
+    class: DETERMINISTIC
+    measurement: "npm audit --omit=dev --json total vulnerability count"
+    direction: lower-is-better
+  - name: static_security_findings
+    class: DETERMINISTIC
+    measurement: "static grep count for unsafe sinks and hardcoded key/seed patterns"
+    direction: lower-is-better

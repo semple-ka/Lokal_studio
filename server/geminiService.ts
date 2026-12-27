@@ -165,7 +165,10 @@ Channel Format: ${params.channel || 'Email Launch'}`;
 
   let parsed: Partial<GeneratedCampaignCopy> = {};
   try {
-    parsed = JSON.parse(rawJson || '{}') as Partial<GeneratedCampaignCopy>;
+    const rawParsed: unknown = JSON.parse(rawJson || '{}');
+    if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+      parsed = rawParsed as Partial<GeneratedCampaignCopy>;
+    }
   } catch {
     parsed = {
       headline: 'Campaign Draft',

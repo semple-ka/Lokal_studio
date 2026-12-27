@@ -20,6 +20,7 @@ import {
   DEFAULT_PROMPT_LIBRARY,
   DEFAULT_SETTINGS,
   INITIAL_MODELS,
+  isTerminalCommandBlocked,
   normalizeBaseUrl,
   runCrossCheckVerification,
 } from './studioLogic';
@@ -59,8 +60,39 @@ export function isCapacitorAndroidRuntime(): boolean {
   return proto === 'capacitor:' || proto === 'file:';
 }
 
+export function clampFiniteNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function extractMessageText(parsed: {
+  choices?: Array<{ message?: { content?: unknown } }>;
+  content?: Array<{ text?: unknown }>;
+}): string {
+  const choiceContent = parsed.choices?.[0]?.message?.content;
+  if (typeof choiceContent === 'string') return choiceContent;
+  if (Array.isArray(choiceContent)) {
+    const joined = choiceContent
+      .map((part) => (typeof part === 'string' ? part : typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
+      .join('');
+    if (joined) return joined;
+  }
+  const anthropicText = parsed.content?.[0]?.text;
+  if (typeof anthropicText === 'string') return anthropicText;
+  return '';
+}
+
 function normalizeClientSandboxPath(rawPath: string): string | null {
-  if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) return null;
+  if (
+    !rawPath ||
+    typeof rawPath !== 'string' ||
+    rawPath.includes('\0') ||
+    /%00/i.test(rawPath) ||
+    /%2e%2e/i.test(rawPath)
+  ) {
+    return null;
+  }
   const cleaned = rawPath.trim().replace(/\\/g, '/');
   if (!cleaned.startsWith('/LokalStudio/') || cleaned === '/LokalStudio/') return null;
   const parts: string[] = [];
@@ -87,12 +119,14 @@ function isLoopbackUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
     return (
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === '::1' ||
-      parsed.hostname === '10.0.2.2' ||
-      parsed.hostname === '10.0.3.2'
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '10.0.2.2' ||
+      host === '10.0.3.2'
     );
   } catch {
     return false;
@@ -309,10 +343,19 @@ function buildConnectorHeaders(
   if (providerPreset === 'Anthropic' || authHeaderType === 'x-api-key') {
     headers['anthropic-version'] = '2023-06-01';
   }
-  for (const h of customHeaders) {
-    const k = h.key.trim();
-    const v = h.value.trim();
-    if (k && v) headers[k] = v;
+  const forbiddenHeaders = new Set([
+    'host',
+    'content-length',
+    'transfer-encoding',
+    'connection',
+    'keep-alive',
+    'upgrade',
+  ]);
+  for (const h of Array.isArray(customHeaders) ? customHeaders : []) {
+    if (!h || typeof h.key !== 'string' || typeof h.value !== 'string') continue;
+    const k = h.key.replace(/[\r\n]/g, '').trim();
+    const v = h.value.replace(/[\r\n]/g, '').trim();
+    if (k && v && !forbiddenHeaders.has(k.toLowerCase())) headers[k] = v;
   }
   return headers;
 }
@@ -359,7 +402,7 @@ async function callConnectorDirectly(params: {
       };
 
   const startedAt = Date.now();
-  const safeTimeoutMs = Math.min(180, Math.max(5, params.connector.timeoutSec || 30)) * 1000;
+  const safeTimeoutMs = clampFiniteNumber(params.connector.timeoutSec, 5, 180, 30) * 1000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
   try {
@@ -380,8 +423,8 @@ async function callConnectorDirectly(params: {
       throw new Error(`Connector HTTP ${res.status}: ${text.slice(0, 180)}`);
     }
     let parsed: {
-      choices?: Array<{ message?: { content?: string } }>;
-      content?: Array<{ text?: string }>;
+      choices?: Array<{ message?: { content?: unknown } }>;
+      content?: Array<{ text?: unknown }>;
       usage?: {
         total_tokens?: number;
         prompt_tokens?: number;
@@ -395,8 +438,7 @@ async function callConnectorDirectly(params: {
     } catch {
       throw new Error('Connector returned non-JSON response.');
     }
-    const replyText =
-      parsed.choices?.[0]?.message?.content ?? parsed.content?.[0]?.text ?? '';
+    const replyText = extractMessageText(parsed);
     const tokensUsed =
       parsed.usage?.total_tokens ??
       (parsed.usage?.prompt_tokens ?? parsed.usage?.input_tokens ?? 0) +
@@ -452,7 +494,23 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/settings' && method === 'POST') {
-    const patch = body as Partial<WorkspaceSettings>;
+    const raw = body as Partial<WorkspaceSettings>;
+    const patch: Partial<WorkspaceSettings> = { ...raw };
+    if (raw.freeRamGb !== undefined) {
+      patch.freeRamGb = clampFiniteNumber(raw.freeRamGb, 0.5, 128, 1.8);
+    }
+    if (raw.freeStorageGb !== undefined) {
+      patch.freeStorageGb = clampFiniteNumber(raw.freeStorageGb, 0.5, 4096, 42);
+    }
+    if (raw.monthlyCostLimitUsd !== undefined) {
+      patch.monthlyCostLimitUsd = clampFiniteNumber(raw.monthlyCostLimitUsd, 0, 100000, 10);
+    }
+    if (raw.contextWindow !== undefined && ![2048, 4096, 8192].includes(Number(raw.contextWindow))) {
+      delete patch.contextWindow;
+    }
+    if (raw.outputLimit !== undefined && ![300, 800, 1500].includes(Number(raw.outputLimit))) {
+      delete patch.outputLimit;
+    }
     state.settings = {
       ...state.settings,
       ...patch,
@@ -628,7 +686,10 @@ async function handleStandaloneApi(
         .trim();
       let parsed: Partial<CampaignBundle> = {};
       try {
-        parsed = JSON.parse(cleaned || '{}') as Partial<CampaignBundle>;
+        const rawParsed: unknown = JSON.parse(cleaned || '{}');
+        if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+          parsed = rawParsed as Partial<CampaignBundle>;
+        }
       } catch {
         parsed = { headline: 'Campaign Draft', bodyCopy: result.replyText };
       }
@@ -704,13 +765,25 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/prompts' && method === 'POST') {
-    const tpl = body as unknown as PromptTemplate;
-    if (!tpl?.id || !tpl?.title?.trim() || !tpl?.promptText?.trim()) {
-      return jsonResponse({ error: 'Prompt id, title, and promptText are required.' }, 400);
+    const tpl = body as Partial<PromptTemplate>;
+    const title = typeof tpl?.title === 'string' ? tpl.title.trim() : '';
+    const promptText = typeof tpl?.promptText === 'string' ? tpl.promptText.trim() : '';
+    if (!title || !promptText) {
+      return jsonResponse({ error: 'Title and promptText are required.' }, 400);
     }
-    const idx = state.prompts.findIndex((p) => p.id === tpl.id);
-    if (idx >= 0) state.prompts[idx] = tpl;
-    else state.prompts.unshift(tpl);
+    const id =
+      typeof tpl.id === 'string' && tpl.id.trim()
+        ? tpl.id.trim()
+        : `prompt-${Date.now().toString(36)}`;
+    const normalized: PromptTemplate = {
+      id,
+      title,
+      category: tpl.category ?? 'Campaign',
+      promptText,
+    };
+    const idx = state.prompts.findIndex((p) => p.id === id);
+    if (idx >= 0) state.prompts[idx] = normalized;
+    else state.prompts.unshift(normalized);
     saveState(state);
     return jsonResponse({ prompts: state.prompts });
   }
@@ -820,10 +893,24 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/device/log' && method === 'POST') {
+    const allowedPerm = new Set(['Allowed', 'Asked', 'Denied', 'Blocked']);
+    const allowedDecision = new Set(['Allow Once', 'Allow Always', 'Deny', 'Emergency Stop']);
+    const perm = typeof body.permissionResult === 'string' && allowedPerm.has(body.permissionResult)
+      ? (body.permissionResult as DeviceControlLogEntry['permissionResult'])
+      : 'Asked';
+    const decision = typeof body.userDecision === 'string' && allowedDecision.has(body.userDecision)
+      ? (body.userDecision as DeviceControlLogEntry['userDecision'])
+      : 'Deny';
     const entry: DeviceControlLogEntry = {
       id: `dev-${Date.now()}`,
       executedAt: Date.now(),
-      ...(body as Omit<DeviceControlLogEntry, 'id' | 'executedAt'>),
+      taskId: typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId : `dev-${Date.now()}`,
+      category: (typeof body.category === 'string' ? body.category : 'File Control') as DeviceControlLogEntry['category'],
+      deviceAction: typeof body.deviceAction === 'string' ? body.deviceAction : 'Device action',
+      target: typeof body.target === 'string' ? body.target : '/LokalStudio/',
+      permissionResult: perm,
+      userDecision: decision,
+      resultSummary: typeof body.resultSummary === 'string' ? body.resultSummary : '',
     };
     state.deviceControlLog.unshift(entry);
     saveState(state);
@@ -831,16 +918,21 @@ async function handleStandaloneApi(
   }
 
   if (urlPath === '/api/terminal/log' && method === 'POST') {
-    const entry = {
+    const command = String(body.command ?? '').trim();
+    const blocked = isTerminalCommandBlocked(command);
+    const entry: WorkspaceSnapshot['auditLog'][number] = {
       id: `audit-${Date.now()}`,
       executedAt: Date.now(),
-      taskId: 'terminal',
-      toolName: 'terminal',
-      permissionResult: 'Allowed' as const,
-      userDecision: 'Auto' as const,
-      ...body,
+      taskId: `term-${Date.now()}`,
+      toolName: 'terminal_run',
+      action: command || '(empty)',
+      targetPath: '/LokalStudio/sandbox/',
+      permissionResult: blocked ? 'Blocked' : 'Allowed',
+      userDecision: blocked ? 'Denied' : 'Allowed',
+      resultSummary: String(body.resultSummary ?? '').trim(),
+      brainUsed: String(body.brainUsed ?? 'Terminal'),
     };
-    state.auditLog.unshift(entry as WorkspaceSnapshot['auditLog'][number]);
+    state.auditLog.unshift(entry);
     saveState(state);
     return jsonResponse({ entry });
   }
@@ -873,8 +965,8 @@ async function handleStandaloneApi(
           }
           const discovered =
             target.id === 'ollama'
-              ? (json.models ?? []).map((m) => m.name || '').filter(Boolean)
-              : (json.data ?? []).map((m) => m.id || '').filter(Boolean);
+              ? (Array.isArray(json.models) ? json.models : []).map((m) => m?.name || '').filter(Boolean)
+              : (Array.isArray(json.data) ? json.data : []).map((m) => m?.id || '').filter(Boolean);
           return {
             ...target,
             online: true,
@@ -893,9 +985,12 @@ async function handleStandaloneApi(
 
   if (urlPath === '/api/local/chat' && method === 'POST') {
     const baseUrl = String(body.baseUrl ?? '').trim();
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+      return jsonResponse({ error: 'baseUrl and non-empty messages array are required.' }, 400);
+    }
     if (!baseUrl || !isLoopbackUrl(baseUrl)) {
       return jsonResponse(
-        { error: 'Only loopback URLs (localhost, 127.0.0.1, 10.0.2.2) are permitted for local chat.' },
+        { error: 'Only loopback URLs (localhost, 127.0.0.1, [::1], 10.0.2.2) are permitted for local chat.' },
         403
       );
     }
@@ -910,14 +1005,14 @@ async function handleStandaloneApi(
         body: JSON.stringify({
           model: body.model,
           messages: body.messages,
-          temperature: Math.min(2, Math.max(0, Number(body.temperature ?? 0.6))),
-          max_tokens: Math.min(8192, Math.max(16, Number(body.maxTokens ?? 800))),
+          temperature: clampFiniteNumber(body.temperature, 0, 2, 0.6),
+          max_tokens: Math.round(clampFiniteNumber(body.maxTokens, 16, 8192, 800)),
           stream: false,
         }),
       });
       const rawText = await resp.text();
       let json: {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ message?: { content?: unknown } }>;
         usage?: { total_tokens?: number };
         model?: string;
         error?: { message?: string };
@@ -928,7 +1023,7 @@ async function handleStandaloneApi(
         return jsonResponse({ error: `Non-JSON response from ${baseUrl}` }, 502);
       }
       if (!resp.ok) return jsonResponse(json, resp.status);
-      const replyText = json?.choices?.[0]?.message?.content ?? '';
+      const replyText = extractMessageText(json);
       return jsonResponse({
         replyText,
         tokensUsed: Number(json?.usage?.total_tokens ?? 0),
@@ -993,10 +1088,13 @@ async function handleStandaloneApi(
           error: 'Endpoint returned a non-JSON response.',
         });
       }
-      const models =
-        json.data?.map((m) => m.id).filter((x): x is string => Boolean(x)) ??
-        json.models?.map((m) => m.id || m.name).filter((x): x is string => Boolean(x)) ??
-        [];
+      const models = Array.isArray(json.data)
+        ? json.data.map((m) => (typeof m?.id === 'string' ? m.id : '')).filter(Boolean)
+        : Array.isArray(json.models)
+          ? json.models
+              .map((m) => (typeof m?.id === 'string' ? m.id : typeof m?.name === 'string' ? m.name : ''))
+              .filter(Boolean)
+          : [];
       return jsonResponse({ models: models.slice(0, 80), modelsUrl });
     } catch (err) {
       return jsonResponse({
@@ -1045,6 +1143,14 @@ async function handleStandaloneApi(
       updatedAt: Date.now(),
       localApiKey: String(body.apiKey ?? '') || existingConn?.localApiKey || '',
     };
+    const normTest = normalizeBaseUrl(
+      tempConn.baseUrl,
+      tempConn.endpointPath,
+      tempConn.providerPreset
+    );
+    const displayUrl = normTest.isValid
+      ? normTest.fullEndpointUrl
+      : tempConn.baseUrl + tempConn.endpointPath;
     const started = Date.now();
     try {
       const result = await callConnectorDirectly({
@@ -1057,7 +1163,7 @@ async function handleStandaloneApi(
       return jsonResponse({
         status: 'OK',
         latencyMs: result.latencyMs,
-        fullUrl: tempConn.baseUrl + tempConn.endpointPath,
+        fullUrl: displayUrl,
         modelsFound: [],
         modelListed: false,
         responsePreview: result.replyText.slice(0, 180),
@@ -1067,7 +1173,7 @@ async function handleStandaloneApi(
       return jsonResponse({
         status: 'FAILED',
         latencyMs: Date.now() - started,
-        fullUrl: tempConn.baseUrl + tempConn.endpointPath,
+        fullUrl: displayUrl,
         modelsFound: [],
         modelListed: false,
         responsePreview: '',
@@ -1081,7 +1187,12 @@ async function handleStandaloneApi(
 
   if (urlPath === '/api/connectors' && method === 'POST') {
     const incoming = body as Record<string, unknown>;
+    const cleanName = String(incoming.name ?? '').trim();
+    const cleanModelName = String(incoming.modelName ?? '').trim();
     const rawBaseUrl = String(incoming.baseUrl ?? '');
+    if (!cleanName || !rawBaseUrl.trim() || !cleanModelName) {
+      return jsonResponse({ error: 'Name, Base URL, and Model Name are required.' }, 400);
+    }
     const providerPreset =
       (incoming.providerPreset as ConnectorConfig['providerPreset']) ?? 'Custom';
     const endpointPath = String(incoming.endpointPath ?? '/chat/completions');
@@ -1096,7 +1207,7 @@ async function handleStandaloneApi(
     const now = Date.now();
     const saved: StandaloneConnector = {
       id,
-      name: String(incoming.name ?? 'Custom Connector').trim(),
+      name: cleanName,
       providerPreset,
       baseUrl: norm.normalizedBaseUrl,
       endpointPath,
@@ -1108,19 +1219,19 @@ async function handleStandaloneApi(
           : `${apiKey.slice(0, 3)}...${apiKey.slice(-4)}`
         : existing?.maskedKeyPreview ?? 'none',
       hasApiKey: Boolean(apiKey || existing?.localApiKey),
-      modelName: String(incoming.modelName ?? '').trim(),
+      modelName: cleanModelName,
       availableModels: Array.isArray(incoming.availableModels)
         ? (incoming.availableModels as string[])
         : existing?.availableModels ?? [],
       customHeaders: Array.isArray(incoming.customHeaders)
         ? (incoming.customHeaders as Array<{ key: string; value: string }>)
         : existing?.customHeaders ?? [],
-      temperature: Math.min(2, Math.max(0, Number(incoming.temperature ?? existing?.temperature ?? 0.6))),
-      maxTokens: Math.min(32768, Math.max(64, Number(incoming.maxTokens ?? existing?.maxTokens ?? 1024))),
-      timeoutSec: Math.min(180, Math.max(5, Number(incoming.timeoutSec ?? existing?.timeoutSec ?? 30))),
+      temperature: clampFiniteNumber(incoming.temperature, 0, 2, existing?.temperature ?? 0.6),
+      maxTokens: Math.round(clampFiniteNumber(incoming.maxTokens, 64, 32768, existing?.maxTokens ?? 1024)),
+      timeoutSec: Math.round(clampFiniteNumber(incoming.timeoutSec, 5, 180, existing?.timeoutSec ?? 30)),
       supportsTools: Boolean(incoming.supportsTools ?? existing?.supportsTools ?? false),
       supportsVision: Boolean(incoming.supportsVision ?? existing?.supportsVision ?? false),
-      isDefault: Boolean(incoming.isDefault ?? (state.connectors.length === 0)),
+      isDefault: Boolean(incoming.isDefault ?? existing?.isDefault ?? state.connectors.length === 0),
       isActive: incoming.isActive !== false,
       lastTestStatus: existing?.lastTestStatus ?? 'UNTESTED',
       lastLatencyMs: existing?.lastLatencyMs,
@@ -1157,7 +1268,15 @@ async function handleStandaloneApi(
 
   if (urlPath.startsWith('/api/connectors/') && method === 'DELETE') {
     const id = decodeURIComponent(urlPath.replace('/api/connectors/', ''));
+    const removed = state.connectors.find((c) => c.id === id);
+    if (!removed) return jsonResponse({ deleted: false });
     state.connectors = state.connectors.filter((c) => c.id !== id);
+    if (removed.isDefault && state.connectors.length > 0 && !state.connectors.some((c) => c.isDefault)) {
+      state.connectors[0] = { ...state.connectors[0], isDefault: true };
+    }
+    state.chats = state.chats.map((chat) =>
+      chat.connectorId === id ? { ...chat, connectorId: null } : chat
+    );
     saveState(state);
     return jsonResponse({ deleted: true });
   }

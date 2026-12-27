@@ -134,11 +134,12 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
           timeoutSec,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        models?: string[];
-        modelsUrl?: string;
-        error?: string;
-      };
+      const data =
+        (await safeParseJsonResponse<{
+          models?: string[];
+          modelsUrl?: string;
+          error?: string;
+        }>(res)) ?? {};
       if (!res.ok || data.error) {
         setFormError(data.error || `HTTP ${res.status} fetching /models`);
       } else if (Array.isArray(data.models) && data.models.length > 0) {
@@ -182,15 +183,16 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
           timeoutSec,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        status?: 'OK' | 'FAILED';
-        latencyMs?: number;
-        fullUrl?: string;
-        message?: string;
-        responsePreview?: string;
-        modelsFound?: string[];
-        error?: string;
-      };
+      const data =
+        (await safeParseJsonResponse<{
+          status?: 'OK' | 'FAILED';
+          latencyMs?: number;
+          fullUrl?: string;
+          message?: string;
+          responsePreview?: string;
+          modelsFound?: string[];
+          error?: string;
+        }>(res)) ?? {};
       setTestResult({
         status: data.status ?? (res.ok ? 'OK' : 'FAILED'),
         latencyMs: Number(data.latencyMs ?? 0),
@@ -234,9 +236,12 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
       return;
     }
 
-    const safeTemp = Math.min(2, Math.max(0, Number(temperature) || 0.7));
-    const safeMaxTokens = Math.min(16384, Math.max(64, Math.round(Number(maxTokens) || 800)));
-    const safeTimeout = Math.min(120, Math.max(5, Math.round(Number(timeoutSec) || 30)));
+    const rawTemp = Number(temperature);
+    const safeTemp = Math.min(2, Math.max(0, Number.isFinite(rawTemp) ? rawTemp : 0.7));
+    const rawMaxTokens = Number(maxTokens);
+    const safeMaxTokens = Math.min(16384, Math.max(64, Math.round(Number.isFinite(rawMaxTokens) ? rawMaxTokens : 800)));
+    const rawTimeout = Number(timeoutSec);
+    const safeTimeout = Math.min(120, Math.max(5, Math.round(Number.isFinite(rawTimeout) ? rawTimeout : 30)));
 
     setIsSaving(true);
     setFormError(null);
@@ -262,10 +267,11 @@ export const UniversalConnectorView: React.FC<UniversalConnectorViewProps> = ({
           supportsVision,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        connector?: ConnectorConfig;
-        error?: string;
-      };
+      const data =
+        (await safeParseJsonResponse<{
+          connector?: ConnectorConfig;
+          error?: string;
+        }>(res)) ?? {};
       if (!res.ok || !data.connector) {
         setFormError(data.error || 'Could not save connector.');
         return;

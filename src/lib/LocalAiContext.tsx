@@ -497,7 +497,12 @@ export const LocalAiProvider: React.FC<LocalAiProviderProps> = ({
 
       try {
         const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-        parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
+        const rawParsed: unknown = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
+        if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+          parsed = rawParsed as typeof parsed;
+        } else {
+          throw new Error('Non-object JSON response');
+        }
       } catch {
         // Fallback structured parse when lightweight local model outputs plain copy
         const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);

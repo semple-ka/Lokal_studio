@@ -1,0 +1,36 @@
+# Section 16 — Log Privacy and Redaction Patterns (C17)
+# Applied fail-closed (RP5) before ANY external egress.
+version: "3.1"
+patterns:
+  - name: email
+    regex: "[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}"
+    replacement: "<EMAIL>"
+  - name: ipv4
+    regex: "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b"
+    replacement: "<IP>"
+  - name: ipv6
+    regex: "\\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\\b"
+    replacement: "<IP>"
+  - name: bearer_or_auth_header
+    regex: "(?i)(?:authorization\\s*[:=]\\s*bearer\\s+|bearer\\s+)[a-zA-Z0-9._\\-]{12,}"
+    replacement: "<SECRET>"
+  - name: api_key_prefixed
+    regex: "\\b(?:AIza[0-9A-Za-z_\\-]{20,}|sk-[0-9A-Za-z_\\-]{16,}|ghp_[0-9A-Za-z]{20,}|xox[baprs]-[0-9A-Za-z\\-]{10,})\\b"
+    replacement: "<SECRET>"
+  - name: generic_secret_assignment
+    regex: "(?i)(?:api[_-]?key|secret|token|password|encryption[_-]?key)\\s*[:=]\\s*['\"]?[^'\"\\s,;]{8,}['\"]?"
+    replacement: "<SECRET>"
+  - name: jwt
+    regex: "\\beyJ[a-zA-Z0-9_\\-]+\\.[a-zA-Z0-9_\\-]+\\.[a-zA-Z0-9_\\-]+\\b"
+    replacement: "<JWT>"
+  - name: dsn_with_credentials
+    regex: "\\b(?:postgres|postgresql|mysql|mongodb|redis|amqp)(?:\\+srv)?://[^\\s:@]+:[^\\s@]+@[^\\s]+"
+    replacement: "<DSN>"
+  - name: abs_path_outside_repo
+    regex: "(?:/(?:home|Users|root|var|tmp|opt|etc)/[^\\s'\"]+|/app/(?!applet/)[^\\s'\"]+)"
+    replacement: "<PATH>"
+  - name: uuid_in_logs
+    regex: "\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b"
+    replacement: "<UUID>"
+deny_list_names: []
+fail_closed: true

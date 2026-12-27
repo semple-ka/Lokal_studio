@@ -1,0 +1,32 @@
+{
+  "prompt_version": "3.1",
+  "window_limit_cycles": 1000,
+  "total_cycles": 1,
+  "summary": {
+    "commit_rate": 0,
+    "meaningful_commit_rate": 0,
+    "probe_pass_rate": null,
+    "avg_evidence_strength": null,
+    "resume_rate": 0,
+    "no_op_rate": 1,
+    "escalation_rate": 0,
+    "rollback_failure_rate": 0,
+    "cross_kpi_degradation_rate": 0,
+    "search_queries_per_cycle": 2,
+    "evidence_strength_trend": "flat",
+    "kpi_trend": "flat",
+    "candidate_fingerprint_diversity": null
+  },
+  "cycles": [
+    {
+      "cycle_id": "evo-20261227-01",
+      "timestamp": "2026-12-27T03:03:25-08:00",
+      "decision": "NO_OP",
+      "dry_run": true,
+      "selected": "NO_OP",
+      "rule_applied": "R2",
+      "search_queries": 2,
+      "redactions_applied": 0
+    }
+  ]
+}
