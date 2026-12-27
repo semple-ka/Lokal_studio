@@ -2,13 +2,6 @@
 
 ## Active Items
 
-### F1 [MEDIUM] — Hardcoded Fallback Vault Seed (`FAIL-6`)
-- **status:** OPEN
-- **source:** `server/workspaceStore.ts:57`
-- **detected:** 2026-12-27 (`evo-20261227-01`)
-- **summary:** `deriveKey()` falls back to `'lokal-studio-default-local-vault-seed'` when both `CONNECTOR_ENCRYPTION_SECRET` and `GEMINI_API_KEY` are unset.
-- **risk_note:** `RISK=4` (persistence/encryption compatibility with `data/workspace.json` across restarts; requires versioned key envelope or configured env secret + CANARY).
-
 ### F2 [LOW] — Oversized Lazy-Loaded Vite Chunk Warning (`FAIL-2`)
 - **status:** OPEN
 - **source:** `vite build` output (`dist/assets/lib-DbM4P1Ls.js`, 6,139.64 kB raw / 2,194.24 kB gzip)
@@ -16,6 +9,12 @@
 - **summary:** Build emits `Some chunks are larger than 1200 kB after minification` from lazy-imported `@mlc-ai/web-llm` (and `wllama-DBdA1zH0.wasm` asset at 10,838.65 kB raw).
 
 ## Resolved Items
+
+### F1 [MEDIUM] — Hardcoded Fallback Vault Seed (`FAIL-6`)
+- **status:** RESOLVED
+- **resolved:** 2026-12-27 (`evo-20261227-02`, merged to `main` via `c1d40bc739c554dc21b1a431c5a648e39bacb08b`)
+- **source:** `server/workspaceStore.ts:57`
+- **summary:** Replaced hardcoded fallback seed with a persisted per-install 32-byte CSPRNG key (`data/.vault.key`, mode `0600`, gitignored); verified with isolated repro/persistence tests (`9/9` pass, `static_security_findings: 1 -> 0`). Branch `evolution/candidate-evo-20261227-02` deleted after merge.
 
 ### B1 [HIGH] — Missing Git Repository (`NO_GIT_REPO`)
 - **status:** RESOLVED

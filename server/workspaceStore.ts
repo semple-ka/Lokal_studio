@@ -50,12 +50,51 @@ export function normalizeSandboxPath(rawPath: string): string | null {
   return normalized;
 }
 
+const VAULT_KEY_FILE = path.join(DATA_DIR, '.vault.key');
+let cachedLocalVaultKey: Buffer | null = null;
+
+function loadOrCreateLocalVaultKey(): Buffer {
+  if (cachedLocalVaultKey) return cachedLocalVaultKey;
+  try {
+    if (fs.existsSync(VAULT_KEY_FILE)) {
+      const existingHex = fs.readFileSync(VAULT_KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(existingHex)) {
+        cachedLocalVaultKey = Buffer.from(existingHex, 'hex');
+        return cachedLocalVaultKey;
+      }
+    }
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const generated = crypto.randomBytes(32);
+    try {
+      fs.writeFileSync(VAULT_KEY_FILE, `${generated.toString('hex')}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      });
+      cachedLocalVaultKey = generated;
+    } catch (writeErr: unknown) {
+      if ((writeErr as NodeJS.ErrnoException)?.code === 'EEXIST') {
+        const existingHex = fs.readFileSync(VAULT_KEY_FILE, 'utf8').trim();
+        if (/^[0-9a-f]{64}$/i.test(existingHex)) {
+          cachedLocalVaultKey = Buffer.from(existingHex, 'hex');
+          return cachedLocalVaultKey;
+        }
+      }
+      cachedLocalVaultKey = generated;
+    }
+    return cachedLocalVaultKey;
+  } catch {
+    cachedLocalVaultKey = crypto.randomBytes(32);
+    return cachedLocalVaultKey;
+  }
+}
+
 function deriveKey(): Buffer {
-  const seed =
-    process.env.CONNECTOR_ENCRYPTION_SECRET ||
-    process.env.GEMINI_API_KEY ||
-    'lokal-studio-default-local-vault-seed';
-  return crypto.createHash('sha256').update(seed).digest();
+  const seed = process.env.CONNECTOR_ENCRYPTION_SECRET || process.env.GEMINI_API_KEY;
+  if (seed) {
+    return crypto.createHash('sha256').update(seed).digest();
+  }
+  return loadOrCreateLocalVaultKey();
 }
 
 export function encryptSecret(plainText: string): string {

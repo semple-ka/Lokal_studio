@@ -1,21 +1,21 @@
 {
   "prompt_version": "3.1",
   "window_limit_cycles": 1000,
-  "total_cycles": 1,
+  "total_cycles": 2,
   "summary": {
-    "commit_rate": 0,
-    "meaningful_commit_rate": 0,
-    "probe_pass_rate": null,
-    "avg_evidence_strength": null,
+    "commit_rate": 0.5,
+    "meaningful_commit_rate": 1,
+    "probe_pass_rate": 1,
+    "avg_evidence_strength": 5,
     "resume_rate": 0,
-    "no_op_rate": 1,
+    "no_op_rate": 0.5,
     "escalation_rate": 0,
     "rollback_failure_rate": 0,
     "cross_kpi_degradation_rate": 0,
-    "search_queries_per_cycle": 2,
-    "evidence_strength_trend": "flat",
-    "kpi_trend": "flat",
-    "candidate_fingerprint_diversity": null
+    "search_queries_per_cycle": 1,
+    "evidence_strength_trend": "rising",
+    "kpi_trend": "improving",
+    "candidate_fingerprint_diversity": 1
   },
   "cycles": [
     {
@@ -26,6 +26,21 @@
       "selected": "NO_OP",
       "rule_applied": "R2",
       "search_queries": 2,
+      "redactions_applied": 0
+    },
+    {
+      "cycle_id": "evo-20261227-02",
+      "timestamp": "2026-12-27T03:37:10-08:00",
+      "decision": "COMMIT",
+      "dry_run": false,
+      "selected": "H1",
+      "rule_applied": "R1",
+      "evidence_strength": 5,
+      "verdict": "IMPROVED",
+      "candidate_branch": "evolution/candidate-evo-20261227-02",
+      "candidate_hash": "b042a981b611a073e571cee53c6d724f823145c4",
+      "merge_commit": "c1d40bc739c554dc21b1a431c5a648e39bacb08b",
+      "search_queries": 0,
       "redactions_applied": 0
     }
   ]
